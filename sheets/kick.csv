@@ -3,3 +3,6 @@ kick_accel_frames,128,"ticks (60 Hz frames)",3,"0x828590f8 +0x18 converts raw 3 
 kick_after_frames,129,"ticks (60 Hz frames)",35,"0x828590f8 +0x1c converts raw 35 by 1/60 and stores action_ctrl +0x9c; KickState +0x34; total 38 ticks, not 76"
 kick_charge_frames,350,"ticks (60 Hz frames)",0,"NewAcBehavior +0x528; 0x8283e1f0 Phase 0 reads +0x528 x 1/60 (0x82004408) and compares the seconds timer"
 kick_down_accel,538,"m/frame per second",3,"0x82823740 reads NewAcBehavior +0x538 (3.0) x 1/60 at 0x82823938 when pitching down"
+kick_entry_velocity,none,m/tick,"entry velocity preserved","0x8283fdb0 stores only the 3/35 tick durations in KickState +0x30/+0x34; 0x82823740 reads the incoming velocity and accelerates it (kick_accel_tick x speed) for the first 3 ticks, then carries it for 35. The rewrite must not snap to kick_max_tick on start (tests kick_velocity_starts_at_entry_not_max, kick_accelerates_for_3_ticks)."
+kick_hit_sphere,bulletexplosion 4100 init_radius,metres,7,"row 4100 init_radius = 7.0; origin = AC position + 4 m up + 2.5 m along kick dir (SimWorld::step_melee). Single hit per activation (hit_applied)."
+kick_hit_fx_se,row 99000,ffx/sound,135 / 9027 / 9202,"bullethitsfxparam 99000 dry/effective 135; bullethitseparam 99000 dry 9027/ac_hi 9202 (w00009202 Kick_vioHit19). Game spawns FFX 135 and sound::shot SE at the contact point."

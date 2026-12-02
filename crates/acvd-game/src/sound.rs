@@ -1943,6 +1943,32 @@ mod tests {
         assert!((boosted_mean - 2.0 * 0.6366).abs() < 0.05, "{boosted_mean}");
     }
 
+    /// Every melee swing/ignition/pile-fire and blade/pile/kick contact SE resolves in the
+    /// loaded FEV projects and the first-use preload decodes its samples.
+    #[test]
+    fn every_melee_se_resolves_and_preloads_in_fev() {
+        let iso = acvd_formats::vfs::repo_root().join(acvd_formats::vfs::X360_ISO);
+        let Ok(disc) = Disc::open(&iso) else {
+            return;
+        };
+        let mut cues = Cues::load(&disc);
+        // `w00000003` is present in `acv2_se_weapon.fev` but has a null sound def (65535), so
+        // it resolves as a silent pile event; the other pile/laser swing ids have waves.
+        let melee = [
+            "w00000001", "w00000002", "w00000004", "w00000005", "w00000006",
+            "w00000007", "w00000080", "w00009027", "w00009028", "w00009501",
+            "w00009521", "w00009700", "w00009202",
+        ];
+        for cue in melee {
+            let resolved = cues.projects.iter().any(|(project, _)| {
+                project.event(cue).is_some() && !project.waves(cue).is_empty()
+            });
+            assert!(resolved, "melee SE {cue} does not resolve in a loaded FEV project");
+        }
+        let mut assets = Assets::<AudioSource>::default();
+        cues.preload(melee.into_iter(), &mut assets);
+    }
+
     #[test]
     fn map_ambient_events_come_from_the_map_se_project() {
         assert_eq!(category_cue(5, 2010).as_deref(), Some("m00002010"));

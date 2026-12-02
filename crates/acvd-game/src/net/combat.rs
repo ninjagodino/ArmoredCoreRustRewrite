@@ -221,12 +221,8 @@ pub fn apply_combat(
         if session.local_id != Some(damage.target) {
             continue;
         }
-        let last = fx
-            .last_damage_tick
-            .get(&damage.target)
-            .copied()
-            .unwrap_or(0);
-        if last != 0 && damage.tick <= last {
+        let last = fx.last_damage_tick.get(&damage.target).copied();
+        if !authoritative_damage_is_new(last, damage.tick) {
             continue;
         }
         fx.last_damage_tick.insert(damage.target, damage.tick);
@@ -327,6 +323,13 @@ pub fn apply_combat(
     }
 }
 
+/// A reliable-unordered `DamageEvent` is new only when its tick advances the newest applied
+/// tick for that target. A blade swing produces one coalesced event per target per tick; a
+/// resent packet or a second melee hit at the same tick must not double-apply.
+pub(crate) fn authoritative_damage_is_new(last: Option<u32>, tick: u32) -> bool {
+    last.is_none_or(|last| last == 0 || tick > last)
+}
+
 fn apply_authoritative_damage(
     health: &mut PlayerHealth,
     status: Option<Mut<Status>>,
@@ -345,5 +348,34 @@ fn apply_authoritative_damage(
     }
     if let Some(mut status) = status {
         status.ap = health.ap_u32();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A remote blade swing's `DamageEvent` is applied once; a repeated/resent event for the
+    /// same swing tick, or a late older one, is dropped.
+    #[test]
+    fn remote_blade_hits_are_idempotent() {
+        let mut last: std::collections::HashMap<acvd_proto::NetId, u32> =
+            std::collections::HashMap::new();
+        let target = acvd_proto::NetId::new(7).unwrap();
+        let tick = 4321;
+        assert!(authoritative_damage_is_new(last.get(&target).copied(), tick));
+        last.insert(target, tick);
+        assert!(
+            !authoritative_damage_is_new(last.get(&target).copied(), tick),
+            "same blade tick must not double-apply"
+        );
+        assert!(!authoritative_damage_is_new(
+            last.get(&target).copied(),
+            tick - 1
+        ));
+        assert!(authoritative_damage_is_new(
+            last.get(&target).copied(),
+            tick + 1
+        ));
     }
 }

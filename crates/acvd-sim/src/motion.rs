@@ -115,7 +115,9 @@ pub enum BladePhase {
     Dash,
     /// Phase 2 (`0x828af1c8` first `blade_swing_frames` = 12 ticks): active swing & hit window.
     Swing,
-    /// Phase 2 tail (`0x828af30c..0x828af350`, up to `blade_recovery_frames` = 30 ticks): braking recovery.
+    /// Phase 2 tail (`0x828af30c..0x828af350`): braking recovery. `+0x5ae` (30/60 s) is the
+    /// BladeState gate; the body `acmotion` clip (115 laser / 210 physical frames) owns the
+    /// visible reelback and the action ends when that clip ends.
     Recovery,
 }
 
@@ -181,6 +183,11 @@ impl BladeSweep {
 pub struct BladeLaunch {
     /// `0` = right arm, `1` = left arm.
     pub hand_idx: usize,
+    /// Body action id that owns the swing (`0` for hand blades, `221`/`0xdd` for a
+    /// built-in weapon arm such as `am7020`, `0x8284aaf8` -> `0x82883370`). This is the
+    /// presentation selector for the arm's `a00_006` attack clip; it does not change the
+    /// body `BladeState` hit window.
+    pub body_action: u32,
     /// `0x8247f170`: true for KE physical blades & CE heat piles; false for TE laser blades.
     pub physical: bool,
     /// FCS-locked target entity & world position (if any).
@@ -223,6 +230,10 @@ pub struct BladeAction {
     pub phase: BladePhase,
     /// Ticks elapsed in the current phase (`Charge`, `Dash`, or `Swing+Recovery`).
     pub timer: f32,
+    /// 60 Hz ticks since the blade action started. BladeState's `+0x5ac`/`+0x5ae` timers only
+    /// gate the swing/hit window; the body `acmotion` clip keeps playing through reelback, so
+    /// the action ends when that authored clip ends (115 ticks laser, 210 physical).
+    pub anim_timer: f32,
     /// Maximum ticks for `BladePhase::Dash` (`0x828ad510`).
     pub max_dash_ticks: f32,
     /// Entry horizontal speed in m/tick (`0x828ad328`).
@@ -420,10 +431,9 @@ impl AcMotion {
         self.glide = false;
         self.glide_qb = false;
         self.kicks_started += 1;
-        let horiz = Vec2::new(self.velocity.x, self.velocity.z);
-        let speed = horiz.length().max(self.ctrl.kick_max_tick);
-        self.velocity.x = dir.x * speed;
-        self.velocity.z = dir.z * speed;
+        // `0x8283fdb0` stores only the 3/35 tick durations; `AcMove_boostChargeKick`
+        // `0x82823740` reads the entry velocity and accelerates it for the first 3 ticks.
+        // Do not snap to `kick_max_tick` here, or the 3-tick acceleration would be skipped.
         self.kick = Some(KickState {
             timer: 0.0,
             dir,
@@ -468,6 +478,7 @@ impl AcMotion {
             launch,
             phase: BladePhase::Charge,
             timer: 0.0,
+            anim_timer: 0.0,
             max_dash_ticks,
             entry_speed_tick,
             pitch: 0.0,
@@ -1090,7 +1101,9 @@ fn step_kick(p: &mut AcMotion, horizontal: Vec2) -> Option<(Vec2, bool)> {
             horizontal.normalize_or(dir2)
                 * (cur * (1.0 - c.over_max_decel_tick)).max(c.kick_max_tick)
         } else {
-            dir2 * cur.max(c.kick_max_tick * 0.85)
+            // Carry the entry velocity through the 35-tick follow-through. Only the first
+            // 3 ticks accelerate (`0x82823740`); do not snap or boost toward `kick_max_tick`.
+            horizontal
         }
     };
 
@@ -1137,6 +1150,12 @@ fn step_blade(
     let mut b = p.blade.take()?;
     let c = p.ctrl;
     let action_step = p.action_clock.tick();
+    // The animation player advances on every 60 Hz tick. `+0x5ac`/`+0x5ae` are the BladeState
+    // swing/hit gates, not the clip duration: the body slash clips are 115 frames (laser,
+    // a01_150..153/175/176) and 210 frames (physical, a01_154..157/172/173). Keep the action
+    // alive until the authored body clip ends so reelback is not cut at the 30/60 s hit gate.
+    b.anim_timer += 1.0 / TICK_RATE;
+    let anim_secs = if b.launch.physical { 210.0 } else { 115.0 } / TICK_RATE;
 
     let charge_secs = if b.launch.physical {
         NEW_AC_BEHAVIOR.phys_blade_charge_frames
@@ -1144,7 +1163,6 @@ fn step_blade(
         NEW_AC_BEHAVIOR.blade_charge_frames
     } / 60.0;
     let swing_secs = f32::from(NEW_AC_BEHAVIOR.blade_swing_frames) / 60.0;
-    let recovery_secs = f32::from(NEW_AC_BEHAVIOR.blade_recovery_frames) / 60.0;
     let instant_dist = NEW_AC_BEHAVIOR.blade_instant_swing_dist;
     let instant_vert = 1.2;
 
@@ -1170,6 +1188,12 @@ fn step_blade(
 
     let forward = Quat::from_rotation_y(p.yaw) * FORWARD;
     let forward_h = Vec2::new(forward.x, forward.z).normalize_or(Vec2::NEG_Y);
+
+    // The visual clip advances every 60 Hz tick, so its end is not quantized to the 30 Hz
+    // action boundary.
+    if b.anim_timer + 1e-4 >= anim_secs {
+        return Some((blade_brake(p.airborne, horizontal, brake, drag), false));
+    }
 
     if action_step {
         match b.phase {
@@ -1200,21 +1224,14 @@ fn step_blade(
                 }
             }
             BladePhase::Swing => {
-                // Phase 2 is one timer: the swing window is the first `blade_swing_frames`
-                // (12/60 s), then recovery continues in the same timer until
-                // `blade_recovery_frames` (30/60 s).
-                if b.timer + 1e-6 >= recovery_secs {
-                    return Some((blade_brake(p.airborne, horizontal, brake, drag), false));
-                }
+                // `blade_swing_frames` (12/60 s) is the active hit window. Recovery continues
+                // the same phase timer, but the visual body clip owns the total duration.
                 if b.timer + 1e-6 >= swing_secs {
                     b.phase = BladePhase::Recovery;
                 }
                 b.timer += ACTION_DT;
             }
             BladePhase::Recovery => {
-                if b.timer + 1e-6 >= recovery_secs {
-                    return Some((blade_brake(p.airborne, horizontal, brake, drag), false));
-                }
                 b.timer += ACTION_DT;
             }
         }
@@ -2837,6 +2854,64 @@ mod tests {
     }
 
     #[test]
+    fn kick_velocity_starts_at_entry_not_max() {
+        use acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES;
+        let ctrl = AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 5001)
+            .map(|r| AcCtrlParam::calculate(&r.data))
+            .expect("design 5001");
+        let mut p = AcMotion::new(ctrl);
+        let entry = Vec3::new(0.04, 0.0, -0.03);
+        p.velocity = entry;
+        assert!(p.start_kick());
+        assert_eq!(
+            p.velocity, entry,
+            "KickState must keep the entry velocity, not snap to kick_max"
+        );
+        assert!(
+            p.horiz_speed_kmh() < ctrl.kick_max_speed * 0.5,
+            "a slow entry kick must not start at max speed"
+        );
+    }
+
+    #[test]
+    fn kick_accelerates_for_3_ticks() {
+        use acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES;
+        let ctrl = AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 5001)
+            .map(|r| AcCtrlParam::calculate(&r.data))
+            .expect("design 5001");
+        let ground = Collision::with_hits(
+            vec![crate::collision::Plane {
+                y: 0.0,
+                layer: Layer::Ground,
+            }],
+            Vec::new(),
+        );
+        let mut p = AcMotion::new(ctrl);
+        let mut pos = Vec3::ZERO;
+        p.velocity = Vec3::new(0.0, 0.0, -0.02);
+        assert!(p.start_kick());
+        let mut speeds = Vec::new();
+        for _ in 0..5 {
+            step(&mut p, &InputFrame::default(), &mut pos, &ground);
+            speeds.push(Vec2::new(p.velocity.x, p.velocity.z).length());
+        }
+        assert!(
+            speeds[0] > 0.02 && speeds[1] > speeds[0] && speeds[2] > speeds[1],
+            "the first 3 ticks must accelerate from the entry speed: {speeds:?}"
+        );
+        assert!(
+            (speeds[3] - speeds[2]).abs() < 1e-4,
+            "the 35-tick follow-through must not keep accelerating: {speeds:?}"
+        );
+    }
+
+    #[test]
     fn blade_homing_lunge_and_swing_phases() {
         use acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES;
         let ctrl = AC_ASSEMBLY_DESIGN_ST_FILES
@@ -2859,6 +2934,7 @@ mod tests {
         let target_pos = Vec3::new(0.0, 3.0, -25.0);
         let launch = BladeLaunch {
             hand_idx: 1,
+            body_action: 0,
             physical: false,
             target: Some((0, target_pos)),
             target_valid: true,
@@ -3458,6 +3534,7 @@ mod tests {
     fn blade_test_launch(target: Option<Vec3>, target_valid: bool) -> BladeLaunch {
         BladeLaunch {
             hand_idx: 0,
+            body_action: 0,
             physical: false,
             target: target.map(|p| (0, p)),
             target_valid,
@@ -3528,33 +3605,50 @@ mod tests {
     }
 
     #[test]
-    fn recovery_ends_on_16th_action_step() {
+    fn laser_reelback_runs_to_the_115_frame_body_clip() {
         let mut p = blade_test_motion();
         assert!(p.start_blade(blade_test_launch(None, true)));
         let pos = Vec3::ZERO;
-        let mut boundary = 0;
-        let mut swing_at = 0;
-        let mut end_at = 0;
-        for _ in 0..120 {
-            if p.action_clock.ticks() % 2 == 0 {
-                boundary += 1;
+        let mut ticks = 0;
+        let mut saw_recovery = false;
+        for _ in 0..200 {
+            if p.blade.as_ref().map(|b| b.phase) == Some(BladePhase::Recovery) {
+                saw_recovery = true;
             }
-            let before = p.blade.as_ref().map(|b| b.phase);
-            let active = step_blade(&mut p, pos, Vec2::ZERO, 0.0, 0.0).is_some();
-            let after = p.blade.as_ref().map(|b| b.phase);
-            if before != Some(BladePhase::Swing) && after == Some(BladePhase::Swing) {
-                swing_at = boundary;
-            }
-            if !active {
-                end_at = boundary;
+            let _ = step_blade(&mut p, pos, Vec2::ZERO, 0.0, 0.0);
+            ticks += 1;
+            if p.blade.is_none() {
                 break;
             }
         }
-        assert_eq!(swing_at, 4);
-        assert_eq!(
-            end_at,
-            swing_at + 16,
-            "Phase 2 must end on its 16th action step (30/60 s)"
+        assert!(saw_recovery, "the hit gate must still hand off to recovery");
+        assert_eq!(ticks, 115, "laser acmotion a01_150..153 is 115 frames");
+        assert!(
+            (ticks as f32 / TICK_RATE - 115.0 / TICK_RATE).abs() < 1e-4,
+            "laser swing + reelback must last 115/60 s"
+        );
+        assert!(p.blade.is_none());
+    }
+
+    #[test]
+    fn physical_reelback_runs_to_the_210_frame_body_clip() {
+        let mut p = blade_test_motion();
+        let mut launch = blade_test_launch(None, true);
+        launch.physical = true;
+        assert!(p.start_blade(launch));
+        let pos = Vec3::ZERO;
+        let mut ticks = 0;
+        for _ in 0..300 {
+            let _ = step_blade(&mut p, pos, Vec2::ZERO, 0.0, 0.0);
+            ticks += 1;
+            if p.blade.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ticks, 210, "physical acmotion a01_154..157 is 210 frames");
+        assert!(
+            (ticks as f32 / TICK_RATE - 210.0 / TICK_RATE).abs() < 1e-4,
+            "physical swing + reelback must last 210/60 s"
         );
         assert!(p.blade.is_none());
     }

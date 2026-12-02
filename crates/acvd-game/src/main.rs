@@ -2062,6 +2062,9 @@ fn show(
         if part.placement.column == "arms" {
             let mut transition_cues = weapon_anims.transition_cues();
             transition_cues.extend(["c00000047".to_string(), "c00000045".to_string()]);
+            // Decode the first-use swing/ignition and blade/pile hit cues so the first melee
+            // attack does not synchronously XMA-decode on the swing frame.
+            transition_cues.extend(weapons::Armament::from_design(&design_data).melee_preload_cues());
             commands.insert_resource(sound::PreloadCues(transition_cues));
         }
         sfx::effect_points(&mut commands, &part.rig, &joints, part.placement.column);

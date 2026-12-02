@@ -44,6 +44,8 @@ pub struct RemoteLod {
 pub struct RemoteFx {
     timer: f32,
     last_pose: u8,
+    /// Blade swing was active last frame, so the trail FFX spawns once per swing.
+    blade_active: bool,
 }
 
 /// Hand/rack weapon mesh entities per side, plus the replicated bay state.
@@ -324,6 +326,12 @@ pub fn sync(
         }
         commands.entity(root).try_insert(Visibility::Visible);
         let speed_ms = view_sample.vel.length() * 60.0;
+        let blade_row = (view_sample.pose == pose_state::BLADE)
+            .then(|| {
+                id.and_then(|id| session.loadouts.get(&id))
+                    .map(|loadout| blade_pose_row(loadout, &view_sample))
+            })
+            .flatten();
         let walk_max_ms = id
             .and_then(|id| session.loadouts.get(&id))
             .map(|loadout| {
@@ -344,11 +352,27 @@ pub fn sync(
                     dt,
                 );
                 if !rack_animating {
-                    drive_animation(&garage, &mut npc, &view_sample, speed_ms, walk_max_ms, dt);
+                    drive_animation(
+                        &garage,
+                        &mut npc,
+                        &view_sample,
+                        speed_ms,
+                        walk_max_ms,
+                        dt,
+                        blade_row,
+                    );
                 }
             }
             (Some(mut npc), None) => {
-                drive_animation(&garage, &mut npc, &view_sample, speed_ms, walk_max_ms, dt);
+                drive_animation(
+                    &garage,
+                    &mut npc,
+                    &view_sample,
+                    speed_ms,
+                    walk_max_ms,
+                    dt,
+                    blade_row,
+                );
             }
             _ => {}
         }
@@ -361,6 +385,20 @@ pub fn sync(
             if view_sample.pose == pose_state::QB && marker.last_pose != pose_state::QB {
                 fx.push((view_sample.pos + Vec3::Y * 2.0, 305));
             }
+            let blade_now = view_sample.pose == pose_state::BLADE;
+            if blade_now && !marker.blade_active {
+                let trail = id
+                    .and_then(|id| session.loadouts.get(&id))
+                    .map(|loadout| {
+                        let design = acvd_sim::stats::design_from_loadout(loadout);
+                        crate::weapons::Armament::from_design(&design).blade_trail_fx()
+                    })
+                    .unwrap_or(0);
+                if trail > 0 {
+                    fx.push((view_sample.pos + Vec3::Y * 4.5, trail));
+                }
+            }
+            marker.blade_active = blade_now;
             marker.last_pose = view_sample.pose;
         }
     }
@@ -372,6 +410,37 @@ pub fn sync(
     let _ = &session;
 }
 
+/// Exact remote blade body clip: physical blade / heat pile (`hr2810`-family) use the
+/// `phys_blade_*` rows, laser blades the `blade_*` rows, ground vs air, right vs left.
+fn blade_pose_row(
+    loadout: &acvd_proto::Loadout,
+    sample: &super::interpolation::SampledView,
+) -> u32 {
+    use crate::weapons::Kind;
+    let design = acvd_sim::stats::design_from_loadout(loadout);
+    let arm = crate::weapons::Armament::from_design(&design);
+    let hand = arm
+        .hands
+        .iter()
+        .enumerate()
+        .find(|(_, gun)| gun.kind == Kind::Blade)
+        .map(|(hand, gun)| (hand, gun.blade.is_some_and(|b| b.physical)));
+    let (hand, physical) = hand.unwrap_or((0, false));
+    let air = sample.flags & ac_flags::AIRBORNE != 0;
+    match (physical, air, hand) {
+        (true, false, 0) => 296,
+        (true, false, 1) => 294,
+        (true, true, 0) => 302,
+        (true, true, 1) => 300,
+        (false, false, 0) => 103,
+        (false, false, 1) => 101,
+        (false, true, 0) => 109,
+        (false, true, 1) => 107,
+        _ => 100,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn drive_animation(
     garage: &Garage,
     npc: &mut NpcMotion,
@@ -379,9 +448,13 @@ fn drive_animation(
     speed_ms: f32,
     walk_max_ms: f32,
     _dt: f32,
+    blade_row: Option<u32>,
 ) {
     let local_vel = Quat::from_rotation_y(-sample.yaw).mul_vec3(sample.vel * 60.0);
-    if let Some((row, looping)) = pose_row(sample.pose) {
+    if let Some((mut row, looping)) = pose_row(sample.pose) {
+        if let Some(exact) = blade_row {
+            row = exact;
+        }
         if let Some(clip) = find(PARAM_ACMOTION_BIN, row) {
             let _ = npc
                 .motion

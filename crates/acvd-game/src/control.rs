@@ -1799,6 +1799,17 @@ pub fn pilot(
     motion.core_ctrl.enabled = core_allowed;
     motion.core_ctrl.target_yaw = core_yaw;
     motion.core_ctrl.target_pitch = core_pitch;
+    // Blade rows 100-113/293-306 set `AC_MOTIONINFO.b_disable_core_ctrl` (0x82883370).
+    // Disabling alone only starts the 120-frame Core Control release, leaving a decaying
+    // camera-aim offset on `core` through the swing; the authored melee torso twist must own
+    // the upper body instead. Also drop any upper-layer stance so a late sniper release cannot
+    // keep driving `c_center`/`core` while the full-body blade clip plays on the legs.
+    if p.in_blade() {
+        motion.clear_upper(0.0);
+        motion.core_ctrl.weight = 0.0;
+        motion.core_ctrl.yaw = 0.0;
+        motion.core_ctrl.pitch = 0.0;
+    }
 
     if let Ok((mut o, mut cam, mut proj, mut blur)) = cams.single_mut() {
         o.follow = true;

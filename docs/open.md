@@ -663,32 +663,58 @@ in order:
       The part-local deploy/stow TAE is verified by the deterministic test above (parts
       `own007420.tae` anims 4/5, FFX `4109`/`98` and kind-204 sounds `c00000056`/`57`).
       Kind 1 `10:50`/`11:50` is a part-animation selector, not a sound. `am7020`'s
-      `a00_006` 40-frame attack clip is wired and the body reaches `BladePhase::Swing`, but
-      `own007020.tae` anim 6 has no FFX and the canonical 360 base+6 selector is unproven.
-  - **Melee Overhaul Milestone A (Phases 0-3) done 2026-11-27, left uncommitted for the
-    Milestone B checkpoint:** (1) Gate 1 hand-part clips: `0x8284b198` (weapon-controller
-    vtable `0x82044fc0+0x28`) selects the blade action array
-    `[0,0xc2,0xc4,0xc6,0xc8,0xca,0xcc,0xce,0xd0]` while `0x82848690` is in body blade state
-    `0xc8`/`0xce`; `0x82883370 -> 0x828832f8 -> 0x82882ff0` resolves the action entry to the
-    part animation list. Dumped binders: `hr0150_a.bnd.dcx` ids 0/1/2/3 =
-    `a00_000/010/011/100`, `hr2810_a.bnd.dcx` ids 0/1/2/3/4 = `a00_000/020/021/022/100`;
-    so charge/swing = id 1/2 and hr2810 recovery = id 3 (`sheets/weapon_arm_actions.csv`).
-    (2) Gate 2: `0x828852b8` is only the 6-slot 4-point hit-record writer; the consumer is
-    `0x82885940 -> 0x82885630 -> 0x828855c0`. `BulletBladeSt +0x8 hit_radius` is the
-    target-search sphere (`0x828a3138` copies it to runtime `+0x50` via `0x82475cd8`), while
-    `+0x24 blade_radius` is the swept capsule (`0x828a1fc0`/`0x828a1f48` ->
-    `0x82456a10`/`0x82456ae0` -> `0x828a3988`). `+0x21 b_near_hit_only` is copied to runtime
-    `+0x21` and `0x82885630` applies the 2.0 m near gate (`0x83713e40`); record bit
-    `0x10000000` is the per-target near-only flag (`sheets/blade_hit.csv`). (3) Kick units:
-    `0x828590f8` converts params 128/129 by `1/60` (`0x82004408`) before storing action_ctrl
-    `+0x98/+0x9c`; `0x8283fdb0` copies them to KickState `+0x30/+0x34`, so 3+35 =
-    **38 60 Hz ticks**, not 76 30 Hz action steps (`sheets/kick.csv`).
-    `acvd-sim` now has `tick::ActionClock` (30 Hz boundaries, clip advances 2 frames/step),
-    the exact `motion::step_blade` phase formulas, `BladeSweep` capsule broad/narrow rule, and
-    per-swing distinct-target dedup/cap/decay. Cargo workspace tests, `check-headless`,
-    `acvd-sheets preflight` (0 errors) and `acvd-index audit` (0 mismatches, 0 PS3 citations)
-    pass. Still open for Milestone B (Phases 4-8): exact blade entry/hit sound & trail FFX
-    placement, hand-part action table runtime entry dump, and the remaining archetypes.
+      `a00_006` 40-frame attack clip is now driven from `BladePhase::Swing` through body action
+      221; `own007020.tae` anim 6 has no FFX/SE (the blade params own the swing effects).
+  - **Melee Overhaul Milestone B (Phases 4-8) done 2026-11-27, left uncommitted for the live
+    checkpoint; see Done "Melee Overhaul Milestone B":** action 221, hand extension clips,
+    animated trails, exact hit FX/SE preloads, the 38-tick Boost Charge Kick, proto sizes, and
+    server melee rewinds are wired; the kick hit tick remains in history after `hit_applied`
+    (`kick_hit_tick_stays_in_history_after_hit_applied`). Remaining follow-up: remote ACs
+    present the physical/laser blade body clip and trail FFX but not the weapon-arm `a00_006`
+    arm clip.
+  - **Melee animation/FFX audit (2026-11-28, uncommitted):** fixed hand-blade clip transitions
+    with a 4-tick local-transform crossfade (`WeaponRig::apply_animated`), held the charge pose
+    until Swing, and made Swing/Recovery advance to the authored extension frames
+    (`a00_010` f13+, `a00_021` f105-120, `a00_022` f40-44) instead of cutting off at the phase
+  boundary. `ani::Track::rotation` now normalizes endpoints before Hermite and keeps tangent
+  sign flips canonical. `BladeTrail` now carries `sfx::BladeSegment`; weapon-arm swings fall
+  back to the `*_armwepunit_07` FLVER dummies when there is no hand hardpoint, and `sfx`
+  stretches `s4014`/`s4171` action-61 energy cores from live hilt..tip and anchors action-40
+  ribbons on the live tip. Tests:     `hand_blade_clips_reach_extension_frames_on_swing_and_recovery`,
+  `melee_animation_tracks_have_no_single_frame_jumps`,
+  `weapon_arm_attack_entry_matches_deployed_pose`,
+  `weapon_arm_attack_missing_translation_tracks_use_rest_not_zero`,
+  `to_transform_is_the_same_x_mirror_as_the_render_bind`,
+  `laser_blade_beam_and_ribbon_draw_from_a_live_hilt_tip_segment`. The two-capture budget
+  remains spent on `--hold f`, which does not deploy the arm (`wep_arm=1 phase=0 frame=0`);
+  live swing/beam/ribbon look is still user-checkable without another capture.
+- **Melee torso layering fix (2026-11-28, uncommitted):** the torso was not frozen by the
+  weapon-arm mask or Core Control. `Motion::play` restarted every non-looping clip on a state
+  change, but blade Charge/Swing/Recovery share one `acmotion` clip (`a01_150`/`152`/`154`/`156`),
+  so Swing replayed f0 and the 12-tick window never reached the authored f18-60 torso keys;
+  only the early leg keys animated. The clip clock now continues when the same non-looping
+  clip is already mid-playback. Blade rows also hard-zero the residual Core Control
+  (`b_disable_core_ctrl`) and clear any upper-layer stance. `melee_swing_twists_core_from_the_shared_body_clip`
+  checks laser, physical/pile, and Vendetta `am7020` at the real 6-charge + 12-swing tick
+  window; `weapon_arm_mask_covers_arms_but_not_torso` keeps `c_center`/`core`/`head` and the
+  shoulder roots on the body clip. Workspace tests, `tools/check-headless.ps1`, and
+  `acvd-index audit` pass; live look is still to be confirmed.
+- **Vendetta arm ownership + 1.0x melee clips (2026-11-28, uncommitted):** dumping `a00_006`
+  against `a01_154..157` shows `a00_006` rotates no `l_kata`/`r_kata` or `*_arm01..hand`
+  tracks; its only moving keys are the `r_armwepunit_07` translation (2.71 m). The body
+  physical clip owns the arm chain, so `WeaponArmRig` now leaves `*_armroot`/`*_arm01..hand`
+  to `pose::animate` during body action 221 and writes only `*_armwepunit_*`. The new
+  `vendetta_blade_tip_sweeps_the_front_arc` test checks `r_arm04` rotates >20 deg and the
+  animated `r_armwepunit_07` blade tip sweeps >2.0 m.
+- **Melee clip duration:** `+0x5ac` (12) / `+0x5ae` (30) are BladeState hit/phase gates
+  (0x828acf00/0x828acf50 multiply the u16 by 1/60), not the visible action length. The
+  hand clips now advance 1.0 clip frame per 60 Hz tick and finish the swing clip before
+  switching to recovery; the BladeAction stays alive until the body `acmotion` clip ends
+  (laser `a01_150..153/175/176` = 115 frames = 1.917 s; physical
+  `a01_154..157/172/173` = 210 frames = 3.5 s). `laser_reelback_runs_to_the_115_frame_body_clip`
+  and `physical_reelback_runs_to_the_210_frame_body_clip` pin those durations, and
+  `hand_blade_clips_play_at_one_frame_per_tick_and_sequence_recovery` pins hr0150 = 60 ticks
+  (1.0 s) and hr2810 = 165 ticks (2.75 s).
   - Firing clips: `ready_position` (+0x153) and `weapon_kind` (+0x0f) are on the sheet. The
     arm clip request is `AimArm` `0x8284a570` -> `0x8289e808` -> `0x82882ad0` (clip 1) for a held
     hand weapon, and the shoulder-slot branch of the part shoot handler `0x8289de30`

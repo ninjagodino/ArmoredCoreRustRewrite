@@ -743,6 +743,38 @@ impl Server {
 
     /// Turns one simulation event into channel traffic: reliable lifecycle/world events, coalesced
     /// `COMBAT` feedback, and deterministic respawn scheduling.
+    /// Validates a sim melee damage event against the rewound `HitboxHistory` attack capsule.
+    /// The sim remains authoritative; a mismatch means the recorded capsule and the live hit
+    /// window drifted (e.g. a target moved between the recorded tick and the step).
+    fn verify_melee_hit(&self, target: acvd_sim::ids::NetId, attacker: acvd_sim::ids::NetId, tick: u32) {
+        let Some(entry) = self.history.at(attacker, tick) else {
+            return;
+        };
+        if entry.blade.is_some() {
+            let hits = self.history.resolve_blade_sweep(
+                &self.world,
+                attacker,
+                tick,
+                0,
+                &[],
+            );
+            if !hits.iter().any(|hit| hit.target == target) {
+                log::warn!(
+                    "blade rewind mismatch: attacker {attacker:?} hit {target:?} at tick {tick} outside recorded capsule"
+                );
+            }
+        } else if entry.kick.is_some()
+            && self
+                .history
+                .resolve_kick(&self.world, attacker, tick, 0, Some(target))
+                .is_none()
+        {
+            log::warn!(
+                "kick rewind mismatch: attacker {attacker:?} hit {target:?} at tick {tick} outside recorded sphere"
+            );
+        }
+    }
+
     fn record_event(&mut self, event: SimEvent) {
         match event {
             SimEvent::Fired { .. } => {}
@@ -788,6 +820,7 @@ impl Server {
                 tick,
                 ..
             } => {
+                self.verify_melee_hit(target, attacker, tick);
                 let amount = amount.round().clamp(0.0, u16::MAX as f32) as u16;
                 let hit_pos = [
                     quantize_coord(position.x),

@@ -139,6 +139,24 @@ pub(crate) struct HazeFx {
     pub color: Vec4,
 }
 
+/// Animated blade hilt..tip segment supplied to an [`Sfx`] while a melee swing runs. FFX
+/// action 61 beam models and action 40 ribbons use this instead of a static effect point.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct BladeSegment {
+    pub hilt: Vec3,
+    pub tip: Vec3,
+}
+
+impl BladeSegment {
+    pub fn dir(&self) -> Vec3 {
+        (self.tip - self.hilt).normalize_or(Vec3::NEG_Z)
+    }
+
+    pub fn length(&self) -> f32 {
+        (self.tip - self.hilt).length()
+    }
+}
+
 /// A playing effect. Effects end on their own when every node's life is over; [`Sfx::stop`]
 /// ends the nodes that never would. The entity despawns when its effect ends.
 #[derive(Component)]
@@ -281,6 +299,15 @@ struct Part {
     positions: Vec<Vec3>,
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
+    /// Model-space span along +Z, used to stretch a beam model from hilt to tip.
+    z_min: f32,
+    z_max: f32,
+}
+
+impl Part {
+    fn z_span(&self) -> f32 {
+        (self.z_max - self.z_min).max(0.001)
+    }
 }
 
 fn setup(
@@ -473,12 +500,22 @@ impl Library {
                 .diffuse
                 .as_deref()
                 .and_then(|name| self.texture_named(name, images));
+            let z_min = positions
+                .iter()
+                .map(|p| p.z)
+                .fold(f32::MAX, f32::min);
+            let z_max = positions
+                .iter()
+                .map(|p| p.z)
+                .fold(f32::MIN, f32::max);
             parts.push(Part {
                 mesh: meshes.add(m.mesh),
                 texture,
                 positions,
                 uvs,
                 indices,
+                z_min,
+                z_max,
             });
         }
         let parts = Some(Arc::new(parts));
@@ -839,6 +876,15 @@ enum Look {
         fade: f32,
         color: ColorCurve,
     },
+}
+
+/// `s4014` (standard laser blade, 4104/4211) and `s4171` (Moonlight/Another Moon,
+/// 4211/4216) are the long energy-core meshes stretched along the live hilt..tip.
+/// FFX paths from `ffxtree --params`: f4104 state 0 action 87 -> node 2101 action 79 ->
+/// spawner 2024 action 14 -> node 2101 action 61 (4014); f4211/f4216 also carry a
+/// state-0 action 40 node (texture 4150) for the swept slash ribbon.
+fn is_blade_beam_model(id: i32) -> bool {
+    matches!(id, 4014 | 4171)
 }
 
 fn look(id: i32, l: &ParamList) -> Option<Look> {
@@ -1571,6 +1617,10 @@ struct Cx<'a, 'w, 's> {
     moves: Vec<(Entity, Transform, Option<PointLight>)>,
     /// Action-43 quads to write to their persistent marker entities.
     haze: Vec<(Entity, HazeFx)>,
+    /// Animated blade hilt..tip for the melee beam/ribbon nodes.
+    blade: Option<BladeSegment>,
+    /// Number of non-empty world-space primitives submitted this step (test/telemetry).
+    drawn: usize,
 }
 
 impl Cx<'_, '_, '_> {
@@ -2014,8 +2064,40 @@ impl NodeRt {
                         };
                     }
                 }
-                for &e in &v.entities {
-                    cx.moves.push((e, tf, None));
+                // f4104/f4211/f4216 put the physical energy-core mesh on the hilt..tip
+                // segment. A static card at the effect point leaves the 26 m blade model
+                // off the blade; stretch it from the animated hilt and orient its +Z at the
+                // tip. Other action-61 models keep their authored effect transform.
+                let beam = cx.blade.filter(|_| is_blade_beam_model(*model));
+                if let Some(blade) = beam.filter(|b| b.length() > 0.05) {
+                    let dir = blade.dir();
+                    let beam_rot = Quat::from_rotation_arc(Vec3::Z, dir);
+                    let parts = cx.lib.model(*model, cx.meshes, cx.images);
+                    for (i, &e) in v.entities.iter().enumerate() {
+                        let (z_min, z_span) = parts
+                            .as_ref()
+                            .and_then(|p| p.get(i))
+                            .map_or((0.0, 1.0), |p| (p.z_min, p.z_span()));
+                        let scale_z = blade.length() / z_span;
+                        let beam_scale = Vec3::new(
+                            s.x * k,
+                            s.y * k,
+                            (s.z * k * scale_z).max(0.001),
+                        );
+                        let translation = blade.hilt - beam_rot * Vec3::Z * (z_min * beam_scale.z);
+                        let tf = Transform {
+                            translation,
+                            rotation: beam_rot,
+                            scale: beam_scale,
+                        };
+                        cx.moves.push((e, tf, None));
+                    }
+                    cx.drawn += v.entities.len();
+                } else {
+                    for &e in &v.entities {
+                        cx.moves.push((e, tf, None));
+                    }
+                    cx.drawn += v.entities.len();
                 }
             }
             Look::Light { color, radius } => {
@@ -2098,10 +2180,13 @@ impl NodeRt {
                 fade,
                 color,
             } => {
-                // Sample the parent effect point (the dummy), not this node's own offset:
-                // f0000134's outer action 34 spins about Y at 201 rad/s, which would alias a
-                // 0.1 m offset into noise.
-                let anchor = Vec3::from(parent.translation);
+                // Sample the live blade tip when the effect carries a hilt..tip segment;
+                // otherwise sample the parent effect point (the dummy), not this node's
+                // own offset: f0000134's outer action 34 spins about Y at 201 rad/s, which
+                // would alias a 0.1 m offset into noise.
+                let anchor = cx
+                    .blade
+                    .map_or(Vec3::from(parent.translation), |blade| blade.tip);
                 if emit {
                     let due = self
                         .ribbon
@@ -2148,6 +2233,9 @@ impl NodeRt {
                         shared_material: true,
                         mesh: Some(mesh),
                     });
+                }
+                if !b.pos.is_empty() {
+                    cx.drawn += 1;
                 }
                 let v = self.visual.as_ref().unwrap();
                 if let Some(mut m) = v.mesh.as_ref().and_then(|h| cx.meshes.get_mut(h)) {
@@ -2480,7 +2568,7 @@ fn simulate(
             Without<crate::env::WaterReflectionCamera>,
         ),
     >,
-    mut effects: Query<(Entity, &mut Sfx, &GlobalTransform)>,
+    mut effects: Query<(Entity, &mut Sfx, &GlobalTransform, Option<&BladeSegment>)>,
     mut visuals: Query<
         (
             &mut Transform,
@@ -2500,7 +2588,7 @@ fn simulate(
             (t, r)
         });
     let dt = time.delta_secs().min(0.1);
-    for (entity, mut sfx, at) in &mut effects {
+    for (entity, mut sfx, at, blade) in &mut effects {
         let stop = sfx.stopping;
         if sfx.run.is_none() {
             let Some(roots) = lib.effect(sfx.id) else {
@@ -2531,6 +2619,8 @@ fn simulate(
             owner: entity,
             moves: Vec::new(),
             haze: Vec::new(),
+            blade: blade.copied(),
+            drawn: 0,
         };
         let world = at.affine();
         let Run { nodes, rng } = run;
@@ -3627,6 +3717,8 @@ mod tests {
                     owner,
                     moves: Vec::new(),
                     haze: Vec::new(),
+                    blade: None,
+                    drawn: 0,
                 };
                 nodes.retain_mut(|n| {
                     let live = n.step(bevy::math::Affine3A::IDENTITY, dt, false, &mut rng, &mut cx);
@@ -3819,6 +3911,131 @@ mod tests {
         assert_eq!(b.uv[1], [1.0, 1.0]);
         assert_eq!(b.uv[4], [0.0, 0.0]);
         assert_eq!(b.uv[5], [1.0, 0.0]);
+    }
+
+    #[test]
+    fn laser_blade_beam_and_ribbon_draw_from_a_live_hilt_tip_segment() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            let eff = acvd_formats::ffx::read(&bytes).expect("parse ffx");
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect::<Vec<_>>()
+        };
+        let run = |id: i32| -> usize {
+            let roots = load(id);
+            let mut world = bevy::prelude::World::new();
+            world.insert_resource(Assets::<bevy::prelude::Mesh>::default());
+            world.insert_resource(Assets::<StandardMaterial>::default());
+            world.insert_resource(Assets::<Image>::default());
+            let mut lib = super::Library {
+                disc: disc.clone(),
+                effects: HashMap::new(),
+                textures: HashMap::new(),
+                models: HashMap::new(),
+                shared_materials: HashMap::new(),
+                packs: acvd_render::Packs::default(),
+                quad: world
+                    .resource_mut::<Assets<bevy::prelude::Mesh>>()
+                    .add(bevy::prelude::Rectangle::new(1.0, 1.0)),
+                haze: world
+                    .resource_mut::<Assets<bevy::prelude::Mesh>>()
+                    .add(bevy::prelude::Rectangle::new(1.0, 1.0)),
+                dot: world.resource_mut::<Assets<Image>>().add(Image::default()),
+                seed: 0x2545_f491,
+            };
+            let mut rng = super::Rng(0x1234_5679);
+            let mut nodes: Vec<_> = roots
+                .iter()
+                .map(|d| {
+                    super::NodeRt::new(
+                        d.clone(),
+                        &mut rng,
+                        bevy::prelude::Quat::IDENTITY,
+                        f32::INFINITY,
+                    )
+                })
+                .collect();
+            let owner = world.spawn_empty().id();
+            let segment = super::BladeSegment {
+                hilt: bevy::prelude::Vec3::ZERO,
+                tip: bevy::prelude::Vec3::new(0.0, 0.0, -22.0),
+            };
+            let mut drawn = 0;
+            for _ in 0..8 {
+                let mut meshes = world
+                    .remove_resource::<Assets<bevy::prelude::Mesh>>()
+                    .unwrap();
+                let mut materials = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
+                let mut images = world.remove_resource::<Assets<Image>>().unwrap();
+                let mut commands = world.commands();
+                let mut cx = super::Cx {
+                    commands: &mut commands,
+                    lib: &mut lib,
+                    meshes: &mut meshes,
+                    materials: &mut materials,
+                    images: &mut images,
+                    camera: bevy::prelude::Vec3::ZERO,
+                    camera_rot: bevy::prelude::Quat::IDENTITY,
+                    owner,
+                    moves: Vec::new(),
+                    haze: Vec::new(),
+                    blade: Some(segment),
+                    drawn: 0,
+                };
+                nodes.retain_mut(|n| {
+                    let live = n.step(
+                        bevy::math::Affine3A::from_translation(segment.hilt),
+                        1.0 / 60.0,
+                        false,
+                        &mut rng,
+                        &mut cx,
+                    );
+                    if !live {
+                        n.clear(&mut cx);
+                    }
+                    live
+                });
+                drawn += cx.drawn;
+                world.flush();
+                world.insert_resource(meshes);
+                world.insert_resource(materials);
+                world.insert_resource(images);
+            }
+            drawn
+        };
+        for id in [4104, 4211, 4216] {
+            assert!(
+                run(id) > 0,
+                "f{id:07} must submit the energy-core model and/or swept ribbon geometry"
+            );
+        }
+        fn find_ribbon(ns: &[std::sync::Arc<super::NodeDef>]) -> bool {
+            ns.iter().any(|n| {
+                matches!(&n.look, Some(super::Look::Ribbon { .. }))
+                    || find_ribbon(&n.children)
+                    || matches!(&n.kind, super::Kind::Spawner { child, .. } if find_ribbon(child))
+            })
+        }
+        for id in [4211, 4216] {
+            assert!(find_ribbon(&load(id)), "f{id:07} must parse the action-40 ribbon");
+        }
     }
 
     #[test]

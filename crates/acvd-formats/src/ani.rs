@@ -176,8 +176,12 @@ impl Track {
         // l/r_armwepunit_06 flips from -1 to +1 at frames 92/93. Linear interpolation
         // between those raw values passes through identity at f92.5 and snaps the blade
         // hinge by 180 degrees. Put the endpoint/tangents in the same hemisphere first.
+        // Interpolate the unit xyz components, not the raw pool values: a non-unit stored
+        // xyz otherwise makes the Hermite endpoints (and hence the reconstructed w) drift.
         let qa = quat(a.rotation);
         let mut qb = quat(b.rotation);
+        let a_xyz = [qa[0], qa[1], qa[2]];
+        let b_xyz = [qb[0], qb[1], qb[2]];
         let dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
         if dot < 0.0 {
             qb = qb.map(|c| -c);
@@ -191,18 +195,18 @@ impl Track {
                     .max(f32::EPSILON);
                 return Some(q.map(|c| c / n));
             }
-            let br = b.rotation.map(|c| -c);
+            let br = b_xyz.map(|c| -c);
             let tb = b.rotation_tangents.map(|t| t.map(|v| v.map(|c| -c)));
             let xyz = match (a.rotation_tangents, tb) {
-                (Some(ta), Some(tb)) => hermite(a.rotation, ta[1], br, tb[0], t, span),
-                _ => std::array::from_fn(|i| a.rotation[i] + (br[i] - a.rotation[i]) * t),
+                (Some(ta), Some(tb)) => hermite(a_xyz, ta[1], br, tb[0], t, span),
+                _ => std::array::from_fn(|i| a_xyz[i] + (br[i] - a_xyz[i]) * t),
             };
             return Some(quat(xyz));
         }
 
         let xyz = match (a.rotation_tangents, b.rotation_tangents) {
-            (Some(ta), Some(tb)) => hermite(a.rotation, ta[1], b.rotation, tb[0], t, span),
-            _ => std::array::from_fn(|i| a.rotation[i] + (b.rotation[i] - a.rotation[i]) * t),
+            (Some(ta), Some(tb)) => hermite(a_xyz, ta[1], b_xyz, tb[0], t, span),
+            _ => std::array::from_fn(|i| a_xyz[i] + (b_xyz[i] - a_xyz[i]) * t),
         };
         Some(quat(xyz))
     }
@@ -564,6 +568,41 @@ mod tests {
         };
         let q = track.rotation(0.5).unwrap();
         assert!(q[0] < -0.99 && q[3].abs() < 1e-5, "{q:?}");
+    }
+
+    #[test]
+    fn quaternion_sign_flip_with_tangents_stays_normalized() {
+        let key = |frame, x| Key {
+            frame,
+            translation: None,
+            rotation: [x, 0.0, 0.0],
+            rotation_tangents: Some([[0.0; 3], [0.0; 3]]),
+            scale: None,
+        };
+        let track = Track {
+            kind: 9,
+            euler: false,
+            // Non-unit stored xyz as well: endpoint normalization must not let the Hermite
+            // basis scale the quaternion off the unit sphere.
+            keys: vec![key(0, -1.5), key(1, 1.5)],
+        };
+        let mut prev: Option<[f32; 4]> = None;
+        for i in 0..=20 {
+            let q = track.rotation(i as f32 / 20.0).unwrap();
+            let norm = q.iter().map(|c| c * c).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-4, "non-unit interpolation: {q:?}");
+            if let Some(p) = prev {
+                let dot = (p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3] * q[3])
+                    .abs()
+                    .clamp(-1.0, 1.0);
+                assert!(
+                    dot.acos().to_degrees() < 30.0,
+                    "tangent sign flip jumped {:.1} deg",
+                    dot.acos().to_degrees()
+                );
+            }
+            prev = Some(q);
+        }
     }
 
     #[test]

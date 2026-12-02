@@ -13,6 +13,8 @@ use acvd_proto::{
 };
 use glam::Vec3;
 
+use acvd_data::generated::bullet::BULLET_BULLETEXPLOSION_BIN;
+
 use crate::collision::{Collision, RayFilter};
 use crate::damage::{self, DamageType, HitResult};
 use crate::events::{SimEvent, WeaponSlot};
@@ -635,6 +637,10 @@ impl SimWorld {
             }
 
             let (power, recoil) = weapons::kick_scaled(attacker);
+            // `BULLET_BULLETEXPLOSION_BIN` row 4100 `init_radius` = 7.0 m, anchored to the
+            // leg/AC transform (4 m up + 2.5 m forward along the kick).
+            let kick_radius = acvd_data::find(BULLET_BULLETEXPLOSION_BIN, 4100)
+                .map_or(7.0, |row| row.data.init_radius.max(3.0));
             let origin = attack.to + Vec3::Y * 4.0 + attack.dir * 2.5;
             let from = attack.from + Vec3::Y * 4.0 + attack.dir * 2.5;
             let mut best: Option<(f32, NetId, Vec3)> = None;
@@ -650,7 +656,7 @@ impl SimWorld {
                     if let Some((t, p, _)) = damage::swept_sphere_hits_sphere(
                         from,
                         origin,
-                        7.0,
+                        kick_radius,
                         center,
                         sphere.radius,
                     ) {
@@ -676,7 +682,7 @@ impl SimWorld {
                         && damage::swept_sphere_hits_sphere(
                             from,
                             origin,
-                            7.0,
+                            kick_radius,
                             prop.center,
                             prop.radius,
                         )
@@ -1284,6 +1290,7 @@ pub fn apply_local_state(ac: &mut SimAc, state: &LocalPlayerState) {
         p.blade = Some(BladeAction {
             launch: BladeLaunch {
                 hand_idx: 0,
+                body_action: 0,
                 physical: false,
                 target: has_target.then_some((0, target)),
                 target_valid: has_target,
@@ -1308,6 +1315,7 @@ pub fn apply_local_state(ac: &mut SimAc, state: &LocalPlayerState) {
                 4 => BladePhase::Recovery,
                 _ => BladePhase::Charge,
             },
+            anim_timer: 0.0,
             timer: state.blade_timer,
             max_dash_ticks: state.blade_max_dash_ticks,
             entry_speed_tick: state.blade_entry_speed,
@@ -1552,6 +1560,7 @@ mod tests {
         BladeAction {
             launch: BladeLaunch {
                 hand_idx: 0,
+                body_action: 0,
                 physical: true,
                 target: None,
                 target_valid: true,
@@ -1572,6 +1581,7 @@ mod tests {
             },
             phase: BladePhase::Swing,
             timer: 0.0,
+            anim_timer: 0.0,
             max_dash_ticks: 0.0,
             entry_speed_tick: 0.0,
             pitch: 0.0,
@@ -1689,6 +1699,70 @@ mod tests {
             !events.iter().any(|e| matches!(e, SimEvent::Damaged { .. })),
             "the per-swing distinct-target cap must stop further hits"
         );
+    }
+
+    #[test]
+    fn kick_hits_once_in_38_ticks() {
+        let mut world = SimWorld::new();
+        let mut attacker = SimAc::new(NetId(1), loadout(), Vec3::ZERO, 0.0, 0);
+        attacker.motion.yaw = 0.0;
+        attacker.motion.velocity = Vec3::new(0.0, 0.0, -0.2);
+        attacker.motion.kick = Some(KickState {
+            timer: 0.0,
+            dir: Vec3::NEG_Z,
+            hit_applied: false,
+        });
+        world.insert(attacker);
+        world.insert(SimAc::new(
+            NetId(2),
+            loadout(),
+            Vec3::new(0.0, 0.0, -5.0),
+            0.0,
+            1,
+        ));
+        let mut collision = Collision::default();
+        let mut hits = 0;
+        let mut kick_ticks = 0;
+        for tick in 0..60 {
+            let events = world.step(
+                &[
+                    (NetId(1), InputFrame::default()),
+                    (NetId(2), InputFrame::default()),
+                ],
+                &mut collision,
+            );
+            hits += events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        SimEvent::Damaged { target, attacker, .. }
+                            if *target == NetId(2) && *attacker == NetId(1)
+                    )
+                })
+                .count();
+            if world.acs[&NetId(1)].motion.kick.is_some() {
+                kick_ticks += 1;
+            }
+            let _ = tick;
+        }
+        assert_eq!(kick_ticks, 38, "KickState is 3 + 35 60 Hz ticks");
+        assert_eq!(hits, 1, "the 7.0 m sphere kick hits once per activation");
+    }
+
+    #[test]
+    fn kick_damage_matches_speed_weight_scale() {
+        let mut ac = SimAc::new(NetId(1), loadout(), Vec3::ZERO, 0.0, 0);
+        ac.motion.velocity = Vec3::new(0.0, 0.0, -0.4);
+        let (power, recoil) = weapons::kick_scaled(&ac);
+        let expected = damage::SpeedWeightScale::kick().scale(
+            ac.stats.ctrl.kick_power,
+            ac.stats.ctrl.kick_recoil,
+            0.4 * 60.0 * 3.6,
+            ac.stats.ctrl.total_weight,
+        );
+        assert!((power - expected.0).abs() < 1e-3, "{power} vs {}", expected.0);
+        assert!((recoil - expected.1).abs() < 1e-3, "{recoil} vs {}", expected.1);
     }
 
     #[test]

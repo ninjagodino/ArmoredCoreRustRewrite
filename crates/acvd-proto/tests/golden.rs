@@ -111,13 +111,32 @@ fn input_frame_is_nine_bytes() {
 }
 
 #[test]
-fn ac_record_is_at_most_32_bytes() {
+fn ac_record_within_32_bytes() {
     let rec = record(42);
     let bytes = rec.to_bytes();
+    assert_eq!(AC_RECORD_BYTES, 28, "the Weapon Arm fields still fit in 28 B");
+    assert!(AC_RECORD_BYTES <= 32);
     assert_eq!(bytes.len(), AC_RECORD_BYTES);
     assert!(bytes.len() <= AcRecord::MAX_WIRE_BYTES);
     assert!(bytes.len() < AcRecord::HARD_CEILING);
     assert_eq!(AcRecord::from_bytes(&bytes).unwrap(), rec);
+    // Weapon-arm fields survive the round trip.
+    assert_eq!(rec.weapon_arm_ticks, 7);
+}
+
+#[test]
+fn local_player_state_keeps_229_bytes() {
+    assert_eq!(LocalPlayerState::WIRE_BYTES, 229);
+    let local = local_state();
+    let bytes = local.to_bytes();
+    assert_eq!(bytes.len(), 229);
+    let back = LocalPlayerState::from_bytes(&bytes).unwrap();
+    assert_eq!(back.weapon_arm_ticks, local.weapon_arm_ticks);
+    assert_eq!(back.weapon_arm_barrel, local.weapon_arm_barrel);
+    assert_eq!(back.weapon_arm_frame, local.weapon_arm_frame);
+    assert_eq!(back.kick_timer, local.kick_timer);
+    assert_eq!(back.blade_timer, local.blade_timer);
+    assert_eq!(back.blade_phase, local.blade_phase);
 }
 
 #[test]

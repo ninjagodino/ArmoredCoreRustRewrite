@@ -592,7 +592,19 @@ impl Motion {
             // A one-shot replays from the start. A wheel clip (dash, air move, glide) is marked
             // non-looping in acmotion but stays on this anim across headings; restarting it
             // every direction change snaps the pose back to frame 0.
-            self.frame = 0.0;
+            //
+            // Blade charge, swing, and recovery are separate acmotion rows that share the
+            // same clip (`a01_150`/`152`/`154`/`156`), so the state change from charge to
+            // swing calls `play` with the same anim ID. Restarting that one-shot at f0 throws
+            // away the charge wind-up and leaves the 12-tick swing on frames where the
+            // upper-body tracks barely move; the big torso keys are at f30-60. Keep the same
+            // clip clock running when the same non-looping clip is still mid-playback.
+            let continuing = self.current_anim_id == anim_id
+                && self.playing
+                && self.frame < self.clip.frames.saturating_sub(1) as f32;
+            if !continuing {
+                self.frame = 0.0;
+            }
         }
         self.current_anim_id = anim_id;
         (self.looping, self.speed, self.playing) = (looping, speed, true);
@@ -763,6 +775,11 @@ pub struct Built {
 }
 
 impl Built {
+    /// Global joint index of the first bone in loaded part `part`.
+    pub(crate) fn first_joint(&self, part: usize) -> Option<usize> {
+        self.parts.get(part).map(|p| p.0)
+    }
+
     /// Rest local of part bone `bone` and the joint index of its parent, if it has one.
     /// The local is the same transform [`spawn`] writes, in Bevy axes.
     pub fn mount_local(&self, part: usize, bone: usize) -> Option<(Option<usize>, Transform)> {
@@ -1715,14 +1732,64 @@ pub fn spawn_static(
     (entities, skins)
 }
 
+/// Test-only joint spawner: same `Driven` setup as [`spawn`] without `Commands`/skins.
+#[cfg(test)]
+pub(crate) fn spawn_for_test(world: &mut World, ac: Entity, built: &Built) -> Vec<Entity> {
+    let entities: Vec<Entity> = built
+        .joints
+        .iter()
+        .map(|_| world.spawn_empty().id())
+        .collect();
+    for (j, spec) in built.joints.iter().enumerate() {
+        let parent_bind = spec
+            .parent
+            .map_or(Affine3A::IDENTITY, |p| built.joints[p].bind);
+        let local = parent_bind.inverse() * spec.bind;
+        let (s, r, t) = local.to_scale_rotation_translation();
+        let transform = to_transform(t, r, s);
+        let mut e = world.entity_mut(entities[j]);
+        e.insert((
+            transform,
+            ChildOf(spec.parent.map_or(ac, |p| entities[p])),
+        ));
+        if let Some(bone) = spec.bone {
+            let absolute = spec.parent.is_none_or(|p| built.joints[p].virtual_bone);
+            e.insert(Driven {
+                bone,
+                absolute,
+                bind: t,
+                upper: built.upper.get(bone).copied().unwrap_or(false),
+                arm_side: built.arm_side.get(bone).copied().flatten(),
+                core_bone: built.core_bones.get(bone).copied().unwrap_or_default(),
+                group: built.groups.get(bone).copied().unwrap_or(0),
+                base: transform,
+                from: transform,
+                generation: 0,
+                upper_from: transform,
+                upper_gen: 0,
+                arm_from: transform,
+                arm_gen: 0,
+            });
+        }
+    }
+    entities
+}
+
 /// Advances the clip(s), fires crossed TAE events, steps Core Control, and poses every driven
 /// joint (with upper/lower body layering and crossfading).
 pub fn animate(
     time: Res<Time>,
     motion: Option<ResMut<Motion>>,
-    mut joints: Query<(&mut Driven, &mut Transform)>,
+    anims: Option<Res<crate::weapons::WeaponAnims>>,
+    mut joints: Query<(Entity, &mut Driven, &mut Transform)>,
 ) {
     let Some(mut m) = motion else { return };
+    // The built-in weapon arm owns the main arm chain while it is out, and during body blade
+    // action 221 (am7020 Vendetta). Leave those joints to `WeaponArmRig`, which writes after
+    // this system, so the body blade clip cannot fight the authored `a00_006`.
+    let mask_weapon_arm = anims
+        .as_ref()
+        .is_some_and(|a| a.weapon_arm_owns_chain());
     let dt = time.delta_secs().min(0.1);
     m.tae_events.clear();
     let frames = m.clip.frames.max(1) as f32;
@@ -1842,7 +1909,14 @@ pub fn animate(
     let arm_return = m.arm_return_fade;
     let (wheel, lean) = (m.wheel.is_some(), m.lean);
     let cc = m.core_ctrl;
-    for (mut d, mut transform) in &mut joints {
+    for (entity, mut d, mut transform) in &mut joints {
+        if mask_weapon_arm
+            && anims
+                .as_ref()
+                .is_some_and(|a| a.is_weapon_arm_joint(entity))
+        {
+            continue;
+        }
         let Some(rest) = m.skeleton.bones.get(d.bone).and_then(|b| b.rest.as_ref()) else {
             continue;
         };
@@ -2044,6 +2118,25 @@ pub fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_transform_is_the_same_x_mirror_as_the_render_bind() {
+        let t = Vec3::new(1.7, -0.4, 2.3);
+        let q = Quat::from_xyzw(0.23, -0.41, 0.17, 0.86).normalize();
+        let s = Vec3::new(1.2, 0.8, 1.1);
+        let mirrored = Mat4::from(mirror(Affine3A::from_scale_rotation_translation(s, q, t)));
+        let local = to_transform(t, q, s).to_matrix();
+        for c in 0..4 {
+            for r in 0..4 {
+                assert!(
+                    (mirrored.col(c)[r] - local.col(c)[r]).abs() < 1e-5,
+                    "to_transform must use one X mirror: ({r},{c}) {} vs {}",
+                    mirrored.col(c)[r],
+                    local.col(c)[r]
+                );
+            }
+        }
+    }
 
     #[test]
     fn hokan_groups_follow_the_nearest_named_ancestor() {
@@ -2492,5 +2585,242 @@ mod tests {
             angle_err < 1.0,
             "CoreControl compounded across clip transitions: err={angle_err:.2} deg"
         );
+    }
+
+    fn world_rotation(world: &World, entity: Entity) -> Quat {
+        let mut q = Quat::IDENTITY;
+        let mut at = Some(entity);
+        while let Some(e) = at {
+            if let Some(tf) = world.get::<Transform>(e) {
+                q = tf.rotation * q;
+            }
+            at = world.get::<ChildOf>(e).map(|c| c.parent());
+        }
+        q
+    }
+
+    fn joint_named(built: &Built, motion: &Motion, name: &str) -> usize {
+        built
+            .joints
+            .iter()
+            .position(|s| {
+                s.bone
+                    .and_then(|b| motion.skeleton.bones.get(b))
+                    .and_then(|b| b.rest.as_ref())
+                    .is_some_and(|r| r.name == name)
+            })
+            .unwrap_or_else(|| panic!("{name} joint"))
+    }
+
+    /// The melee torso keys sit late in the shared `acmotion` blade clip (about f30-60). The
+    /// Charge -> Swing row change must keep that clip clock running instead of reselecting it
+    /// at f0; otherwise the 12-tick swing only shows the nearly static opening frames and the
+    /// torso looks frozen while the early leg keys still animate.
+    #[test]
+    fn melee_swing_twists_core_from_the_shared_body_clip() {
+        use crate::assemble;
+        use acvd_data::generated::ac_unit::{AC_ASSEMBLY_DESIGN_ST_FILES, PARAM_ACMOTION_BIN};
+        use acvd_data::generated::assembly::AC_ASSEMBLY_DESIGN_ST_SLOTS;
+        use std::time::Duration;
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let Ok(disc) = Disc::open(&vfs::default_disc(&root)) else {
+            return;
+        };
+        let design = AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 6001)
+            .expect("design 6001");
+        let built_parts = assemble::assemble(AC_ASSEMBLY_DESIGN_ST_SLOTS, &design.data);
+        let mut loaded = Vec::new();
+        let mut known = vec![None; built_parts.placements.len()];
+        for (index, p) in built_parts.placements.iter().enumerate() {
+            let places = assemble::root_places(p, &built_parts.placements, &known);
+            let (meshes, rig) = acvd_render::rigged_model(&disc, p.model.path, &|root| {
+                assemble::place_of(&places, root)
+            })
+            .expect("rigged_model");
+            known[index] = Some(assemble::Stored {
+                places,
+                frames: rig.frames.clone(),
+            });
+            loaded.push(Loaded {
+                index,
+                placement: p,
+                meshes,
+                rig,
+            });
+        }
+        let mut built = build(&disc, &loaded).expect("pose::build");
+        let core_li = loaded
+            .iter()
+            .position(|l| l.placement.column == "core")
+            .expect("core");
+        let core_root = built.parts[core_li].0;
+        let motion = built.motion.take().expect("motion");
+        let c_center = joint_named(&built, &motion, "c_center");
+        let core_01 = joint_named(&built, &motion, "core_01");
+        let r_kata = joint_named(&built, &motion, "r_kata");
+
+        let mut world = World::new();
+        let ac = world.spawn_empty().id();
+        let entities = spawn_for_test(&mut world, ac, &built);
+        let rest_core = world_rotation(&world, entities[core_root]);
+        let rest_c_center = world_rotation(&world, entities[c_center]);
+        let rest_core_01 = world_rotation(&world, entities[core_01]);
+        let rest_r_kata = world_rotation(&world, entities[r_kata]);
+
+        world.insert_resource(motion);
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_secs_f32(1.0 / 60.0));
+        world.insert_resource(time);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(animate);
+
+        // Laser (right hand), physical/pile (left hand), and am7020 Vendetta (body action 221
+        // uses the physical right-hand blade rows). Charge and swing share one clip id.
+        for (charge_row, swing_row, label) in [
+            (102, 103, "laser blade"),
+            (293, 294, "physical blade/heat pile"),
+            (295, 296, "am7020 Vendetta"),
+        ] {
+            let charge = acvd_data::find(PARAM_ACMOTION_BIN, charge_row)
+                .expect("charge row")
+                .data;
+            let swing = acvd_data::find(PARAM_ACMOTION_BIN, swing_row)
+                .expect("swing row")
+                .data;
+            assert_eq!(
+                charge.anim_id, swing.anim_id,
+                "{label}: charge/swing must share the body clip"
+            );
+
+            {
+                let mut m = world.resource_mut::<Motion>();
+                m.play(&disc, charge.anim_id, false, 1.0, [0.0; 8])
+                    .expect("charge clip");
+                // Charge is 5/60 s (6 ticks); keep the clip's wind-up clock.
+                m.frame = 6.0;
+                m.play(&disc, swing.anim_id, false, 1.0, [0.0; 8])
+                    .expect("swing clip");
+                assert!(
+                    (m.frame - 6.0).abs() < 1e-4,
+                    "{label}: Swing restarted the shared body clip at f{}",
+                    m.frame
+                );
+                // 6 charge ticks + 12 swing ticks = the 12/60 s swing window.
+                m.frame = 18.0;
+                m.fade.secs = [0.0; 8];
+                m.fade.t = 10.0;
+                m.core_ctrl.enabled = false;
+                m.core_ctrl.weight = 0.0;
+            }
+            schedule.run(&mut world);
+
+            let core = world_rotation(&world, entities[core_root])
+                .angle_between(rest_core)
+                .to_degrees();
+            let center = world_rotation(&world, entities[c_center])
+                .angle_between(rest_c_center)
+                .to_degrees();
+            let shoulder = world_rotation(&world, entities[r_kata])
+                .angle_between(rest_r_kata)
+                .to_degrees();
+            let chest = world_rotation(&world, entities[core_01])
+                .angle_between(rest_core_01)
+                .to_degrees();
+            assert!(
+                center > 20.0 && chest > 20.0 && core > 20.0 && shoulder > 20.0,
+                "{label}: torso did not twist with the blade: c_center={center:.1} deg, \
+                 core_01={chest:.1} deg, core={core:.1} deg, r_kata={shoulder:.1} deg"
+            );
+        }
+    }
+
+    /// The weapon-arm ownership mask must cover only the arm chain; `c_center`/`core`/`head`
+    /// stay on the body blade clip.
+    #[test]
+    fn weapon_arm_mask_covers_arms_but_not_torso() {
+        use crate::assemble;
+        use acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES;
+        use acvd_data::generated::assembly::AC_ASSEMBLY_DESIGN_ST_SLOTS;
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let Ok(disc) = Disc::open(&vfs::default_disc(&root)) else {
+            return;
+        };
+        let design = AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 6001)
+            .expect("design 6001");
+        let built_parts = assemble::assemble(AC_ASSEMBLY_DESIGN_ST_SLOTS, &design.data);
+        let mut loaded = Vec::new();
+        let mut known = vec![None; built_parts.placements.len()];
+        for (index, p) in built_parts.placements.iter().enumerate() {
+            let places = assemble::root_places(p, &built_parts.placements, &known);
+            let (meshes, rig) = acvd_render::rigged_model(&disc, p.model.path, &|root| {
+                assemble::place_of(&places, root)
+            })
+            .expect("rigged_model");
+            known[index] = Some(assemble::Stored {
+                places,
+                frames: rig.frames.clone(),
+            });
+            loaded.push(Loaded {
+                index,
+                placement: p,
+                meshes,
+                rig,
+            });
+        }
+        let built = build(&disc, &loaded).expect("pose::build");
+        let motion = built.motion.as_ref().expect("motion");
+        let mut world = World::new();
+        let ac = world.spawn_empty().id();
+        let entities = spawn_for_test(&mut world, ac, &built);
+        let arms_li = loaded
+            .iter()
+            .position(|l| l.placement.column == "arms")
+            .expect("arms");
+        let a_first = built.parts[arms_li].0;
+        let arm_entities: Vec<Entity> =
+            entities[a_first..a_first + loaded[arms_li].rig.bones.len()].to_vec();
+        let leg_type = acvd_data::part_field(design.data.legs as i64, 3, "leg_type") as u8;
+        let mut anims = crate::weapons::WeaponAnims::default();
+        anims.load(
+            &disc,
+            loaded[arms_li].placement,
+            &loaded[arms_li].rig,
+            &arm_entities,
+            leg_type,
+        );
+
+        for name in ["c_center", "core", "core_01", "head", "head_01"] {
+            let j = joint_named(&built, motion, name);
+            assert!(
+                !anims.is_weapon_arm_joint(entities[j]),
+                "weapon-arm mask covers torso bone {name}"
+            );
+        }
+        for name in ["r_kata", "l_kata"] {
+            let j = joint_named(&built, motion, name);
+            assert!(
+                !anims.is_weapon_arm_joint(entities[j]),
+                "weapon-arm mask must leave shoulder root {name} on the body clip"
+            );
+        }
+        for name in ["r_arm01", "l_arm01", "r_arm02", "l_arm02"] {
+            let j = joint_named(&built, motion, name);
+            assert!(
+                anims.is_weapon_arm_joint(entities[j]),
+                "weapon-arm mask must cover the main arm chain ({name})"
+            );
+        }
     }
 }

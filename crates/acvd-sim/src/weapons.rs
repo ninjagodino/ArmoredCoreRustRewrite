@@ -1074,6 +1074,7 @@ impl Armament {
                     let blade = gun.blade.unwrap_or_default();
                     let launch = BladeLaunch {
                         hand_idx: side,
+                        body_action: 0,
                         physical: blade.physical,
                         target: lock_pos.map(|p| (0, p)),
                         target_valid: lock_pos.is_some(),
@@ -1162,6 +1163,8 @@ impl Armament {
                     let blade = gun.blade.unwrap_or_default();
                     out.blades.push(BladeLaunch {
                         hand_idx: 0,
+                        // Built-in weapon arm blade action (`0xdd` = 221), `0x82883370`.
+                        body_action: 221,
                         physical: blade.physical,
                         target: lock_pos.map(|p| (0, p)),
                         target_valid: lock_pos.is_some(),
