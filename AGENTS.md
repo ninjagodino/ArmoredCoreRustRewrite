@@ -166,6 +166,13 @@ Sheets rebuild (after editing `sheets/*.csv`):
 cargo run --release -p acvd-sheets -- all
 ```
 
+### Autonomous Subsystem Parity Sweep (Flash-Safe)
+
+- **Batch cap:** Run `py tools\param_coverage.py --next <subsystem> --limit 5` and work on **at most 5 `UNWIRED` fields per chat session** to prevent context compaction limits.
+- **Terminal-Consumer Rule:** Never assume what a parameter, offset, or register float (`f1`) means at a call site — always trace into callees via `acvd-index` + `tools/x360dis` until citing the terminal arithmetic, comparison, or struct-field write.
+- **Close each field cleanly:** Either wire it into `acvd-sim`/`acvd-game` with a deterministic `cargo test` citing the 360 address, OR (if proven dead/debug on 360) add one row to `sheets/param_ignore.csv` with the 360 address proof.
+- **Feed the flywheel:** Append any newly named functions to `sheets/symbols.csv`, run `py tools\sync_symbols.py --apply` (if Ghidra is up), and re-run `py tools\param_coverage.py` to verify the gap count dropped.
+
 ### Anti-Loop & Local Verification Discipline (Hard Rule)
 
 1. **Deterministic `cargo test` FIRST, `--shot` LAST:**
