@@ -145,3 +145,6 @@ addr,name,summary,evidence
 0x8254fd60,ScanDetailInfoView_ctor,"@ScanDetailInfoDlg_Front scan view ctor: stores the four scan camera bindings at +0x3f50..+0x3f5c.","x360dis 0x8254fd60; @ScanDetailInfoDlg_Front 0x8203cf5c"
 0x8254f218,ScanDetailInfoView_init,"Creates the OpeScanCamera sub-view and binds @ScanDetailInfoDlg_Front UI parts for the scan-detail dialog.","x360dis 0x8254f218; vtable 0x8203d078 slot 0x14"
 0x8272c448,VersusOperatorScene_ScanSetup,"Versus operator scan dialog setup: builds the menu0620 model view and loads $(Data)\param\OpeScanCamera.bin.","x360dis 0x8272c448; path string 0x82078740; VersusOperatorScene.cpp 0x820630a4"
+0x825729d0,MapIconDialog_ctor,"Builds the sortie MapIconDialog mIcon_* subdialogs (self/recon/friend/enemy/beacon/equipment/AP digits) and the map cursor.","x360dis 0x825729d0; MapIconDialog 0x82044134; mIcon_self 0x82044128; caller 0x82575e88"
+0x82575e88,MapDialog_setup,"Sortie map scene setup: loads @MapDialog into the scene, constructs the MapIconDialog and map cursor.","x360dis 0x82575e88; @MapDialog 0x8203c5d4; calls 0x825729d0/0x82574c58/0x82575460; callers 0x826a7ed0/0x827b5290"
+0x829ed728,ParamFile_find,"Looks up a row in a loaded ParamFile: row = key table match, called by every typed param reader.","x360dis 0x829ed728; caller 0x8254ab20 OpeScanCamera_findRow; docs/archive.md OpeScanCamera"
