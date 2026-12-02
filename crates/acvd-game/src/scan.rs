@@ -276,6 +276,13 @@ pub struct ScannedTarget {
     pub ke_def: u16,
     pub ce_def: u16,
     pub te_def: u16,
+    /// Authored Versus operator scan-detail camera for the scanned AC
+    /// (`param/opescancamera.bin`, row `1000` `menu0620-初期位置`, 360 `0x8254b1e0`).
+    /// `@ScanDetailInfoDlg_Front` (`0x8254fd60`) fronts the scanned model with this pose; the
+    /// sortie readout carries it alongside the target data so the scan-detail view can frame the
+    /// model with the authored values.
+    #[allow(dead_code)]
+    pub camera: Option<acvd_sim::scan_camera::OperatorScanCameraPose>,
     /// Remaining display duration in seconds (`NewAcBehavior` field 279 = `10.0` s).
     pub display_remaining: f32,
 }
@@ -683,6 +690,8 @@ pub fn update(
             ke_def: health.defense.ke.threshold,
             ce_def: health.defense.ce.threshold,
             te_def: health.defense.te.threshold,
+            camera: acvd_sim::scan_camera::operator_scan_camera_preset(0, 1000)
+                .map(acvd_sim::scan_camera::operator_scan_camera_pose),
             display_remaining: pilot.ctrl.scan_display_secs.max(1.0),
         });
     }

@@ -16,6 +16,7 @@ pub mod input;
 pub mod map;
 pub mod motion;
 pub mod rng;
+pub mod scan_camera;
 pub mod stats;
 pub mod tick;
 pub mod weapons;

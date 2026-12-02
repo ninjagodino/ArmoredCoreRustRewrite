@@ -102,6 +102,9 @@ addr,name,summary,evidence
 0x8289dab8,WeaponArm_enterStowClip,"Starts the weapon arm base+5 fold clip.","x360dis 0x8289dab8 -> 0x82883228 -> 0x82889b38"
 0x8283e1f0,KickState_phase0,KickState Phase 0: compares kick_charge_frames x 1/60 against the seconds timer; reads NewAcBehavior +0x528.,x360dis 0x8283e1f0; 0x82844570 phase table
 0x8283f8a8,KickState_ctor,KickState constructor: copies the two action-controller kick duration floats into +0x30/+0x34.,x360dis 0x8283f8a8; caller 0x82845698
+0x82845698,KickState_enter,"Allocates/enters KickState: takes the 3/35 frame durations from ActionCtrl +0x98/+0x9c, constructs KickState (0x8283f8a8) and starts the action slot (0x8283d6d0).","x360dis 0x82845698; caller 0x8283fdb0 BoostChargeKick_start"
+0x82844570,KickState_update,"KickState phase update: phase 0 charge, phase 1 accel+after (0x828433a0), phase 2 rebound/end; reads KickState +0x8 timer and +0x30/+0x34 durations.","x360dis 0x82844570; 0x828433a0 phase1"
+0x828a2cc8,Blade_shapeFromWeapon,"Builds the blade collision shape from the animated weapon object (shape type 6 -> 0x8247c958, else weapon vtable +0x58) for the 4-point transform.","x360dis 0x828a2cc8; caller 0x828a30e0"
 0x828433a0,KickState_phase1,KickState Phase 1: ends when timer +0x8 exceeds accel+after durations +0x30/+0x34 (seconds).,x360dis 0x828433a0; 0x82844570 phase table
 0x828590f8,ActionCtrl_buildKickTimes,Action-controller builder: converts the raw kick accel/after frame counts (params 128/129) to seconds by 1/60 and stores action_ctrl +0x98/+0x9c.,x360dis 0x828590f8 0x82859344/0x8285934c; 0x82004408 = 1/60
 0x8286ac40,Kick_damage,Applies the boost-charge-kick hit: base kick power/recoil and single damage_hit_count.,x360dis 0x8286ac40; sheets/ac_ctrl_calc kick_power/kick_recoil
@@ -134,3 +137,11 @@ addr,name,summary,evidence
 0x828ae9e0,Blade_phase0,Blade Phase 0 (charge): wind-up timer and entry-speed/dash-max check.,x360dis 0x828ae9e0; phase table 0x83714024
 0x828af000,Blade_phase1,"Blade Phase 1 (dash): target validity, 12 m + 1.2 m instant swing gate, homing dash.",x360dis 0x828af000; phase table 0x83714024
 0x828af1c8,Blade_phase2,Blade Phase 2 (swing/recovery): 12/60 s swing then 30/60 s recovery.,x360dis 0x828af1c8; phase table 0x83714024
+0x8254ab20,OpeScanCamera_findRow,"Operator scan camera row lookup: row = mode*1000 + sub_id (mulli r11,r5,0x3e8) then ParamFile find 0x829ed728.","x360dis 0x8254ab20; called by 0x8254b1e0/0x8254b100"
+0x8254b1e0,OpeScanCamera_applyRow,"Copies an OPERATOR_SCAN_CAMERA_ST row into the scan view: EyeAngleX/Y deg * 0x8371c0e8 (pi/180), EyeDist in metres, AtOffsetX/Y/Z in metres.","x360dis 0x8254b1e0; param/opescancamera.bin rows 1000-1011"
+0x8254b100,OpeScanCamera_applyRowSnap,"Snaps the same row onto the scan camera interpolator: angles to radians, look-at offset and eye distance to metres.","x360dis 0x8254b100; interpolator fields +0x44/+0x4c/+0x5c"
+0x8254b0b8,OpeScanCameraView_bindParam,"Scan camera view stores the loaded OpeScanCamera ParamFile at +0 and the mode at +4, then builds the interpolator.","x360dis 0x8254b0b8; caller 0x8254b3b0"
+0x8254b3b0,OpeScanCameraView_ctor,"Inner scan camera view ctor: stores the ParamFile/mode sub-object and creates the camera interpolator at +0x30.","x360dis 0x8254b3b0; caller 0x8254f218"
+0x8254fd60,ScanDetailInfoView_ctor,"@ScanDetailInfoDlg_Front scan view ctor: stores the four scan camera bindings at +0x3f50..+0x3f5c.","x360dis 0x8254fd60; @ScanDetailInfoDlg_Front 0x8203cf5c"
+0x8254f218,ScanDetailInfoView_init,"Creates the OpeScanCamera sub-view and binds @ScanDetailInfoDlg_Front UI parts for the scan-detail dialog.","x360dis 0x8254f218; vtable 0x8203d078 slot 0x14"
+0x8272c448,VersusOperatorScene_ScanSetup,"Versus operator scan dialog setup: builds the menu0620 model view and loads $(Data)\param\OpeScanCamera.bin.","x360dis 0x8272c448; path string 0x82078740; VersusOperatorScene.cpp 0x820630a4"
