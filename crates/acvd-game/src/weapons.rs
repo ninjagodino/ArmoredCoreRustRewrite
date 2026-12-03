@@ -183,7 +183,22 @@ pub enum TriggerAction {
 /// Multiple Pulse `99815` 30 m TE sphere, Giga Missile `101010` 100 m mega-blast).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpactBlast {
+    /// `BulletExplosionSt.MaxRadius` (+0x24).
     pub radius: f32,
+    /// `BulletExplosionSt.InitRadius` (+0x20).
+    pub init_radius: f32,
+    /// `BulletExplosionSt.DamageFrame` (+0x28), 60 Hz frames.
+    pub damage_frame: f32,
+    /// `BulletExplosionSt.DamageHitCount` (+0x3c); 0 = one initial hit.
+    pub damage_hit_count: u8,
+    /// `BulletExplosionSt.MinEffectRate` (+0x3d), percent.
+    pub min_effect_rate: u8,
+    /// `BulletExplosionSt.FlashRange` (+0x30), metres.
+    pub flash_range: f32,
+    /// `BulletExplosionSt.FlashTime` (+0x34), seconds.
+    pub flash_time: f32,
+    /// `BulletExplosionSt.bWireThrough` (+0x6).
+    pub wire_through: bool,
     pub damage_type: DamageType,
     pub damage_power: f32,
     pub damage_recoil: f32,
@@ -3057,14 +3072,23 @@ fn apply_impact_blast(
     if blast.hit_fx > 0 {
         commands.spawn((Sfx::new(blast.hit_fx), Transform::from_translation(center)));
     }
-    let flare_scale = (blast.radius / 25.0).clamp(0.7, 2.4);
+    let flare_range = if blast.flash_range > 0.0 {
+        blast.flash_range
+    } else {
+        blast.radius
+    };
+    let flare_scale = (flare_range / 25.0).clamp(0.7, 2.4);
     crate::lens_flare::spawn_point_flare(
         commands,
         center,
         Vec3::new(1.0, 0.72, 0.35),
         1.1,
         flare_scale,
-        0.38,
+        if blast.flash_time > 0.0 {
+            blast.flash_time
+        } else {
+            0.38
+        },
     );
     if blast.hit_se > 0 {
         sound::cue_at(
@@ -3075,6 +3099,14 @@ fn apply_impact_blast(
             center,
         );
     }
+    let schedule = simw::explosion_hits(
+        blast.damage_frame,
+        blast.damage_hit_count,
+        blast.min_effect_rate,
+    );
+    let scale: f32 = schedule.iter().map(|(_, scale)| *scale).sum();
+    let power = blast.damage_power * scale;
+    let recoil = blast.damage_recoil * scale;
     let r2 = blast.radius * blast.radius;
     for (t_ent, target, mut health, t_tf) in targets.iter_mut() {
         if health.destroyed || Some(t_ent) == direct_entity {
@@ -3083,7 +3115,7 @@ fn apply_impact_blast(
         let tpos = t_tf.translation + Vec3::Y * 4.0;
         if tpos.distance_squared(center) <= r2 {
             let (res, lethal) =
-                health.apply_hit(blast.damage_type, blast.damage_power, blast.damage_recoil);
+                health.apply_hit(blast.damage_type, power, recoil);
             health.record_hit_from(center);
             info!(
                 "OW blast hit {} ({}) -{:.0} AP ({:.0}/{:.0}){}",
@@ -3113,14 +3145,23 @@ fn apply_missile_impact_blast(
     if blast.hit_fx > 0 {
         commands.spawn((Sfx::new(blast.hit_fx), Transform::from_translation(center)));
     }
-    let flare_scale = (blast.radius / 25.0).clamp(0.7, 2.4);
+    let flare_range = if blast.flash_range > 0.0 {
+        blast.flash_range
+    } else {
+        blast.radius
+    };
+    let flare_scale = (flare_range / 25.0).clamp(0.7, 2.4);
     crate::lens_flare::spawn_point_flare(
         commands,
         center,
         Vec3::new(1.0, 0.72, 0.35),
         1.1,
         flare_scale,
-        0.38,
+        if blast.flash_time > 0.0 {
+            blast.flash_time
+        } else {
+            0.38
+        },
     );
     if blast.hit_se > 0 {
         sound::cue_at(
@@ -3131,6 +3172,14 @@ fn apply_missile_impact_blast(
             center,
         );
     }
+    let schedule = simw::explosion_hits(
+        blast.damage_frame,
+        blast.damage_hit_count,
+        blast.min_effect_rate,
+    );
+    let scale: f32 = schedule.iter().map(|(_, scale)| *scale).sum();
+    let power = blast.damage_power * scale;
+    let recoil = blast.damage_recoil * scale;
     let r2 = blast.radius * blast.radius;
     for (t_ent, target, mut health, t_tf) in targets.iter_mut() {
         if health.destroyed || Some(t_ent) == direct_entity {
@@ -3139,7 +3188,7 @@ fn apply_missile_impact_blast(
         let tpos = t_tf.translation + Vec3::Y * 4.0;
         if tpos.distance_squared(center) <= r2 {
             let (res, lethal) =
-                health.apply_hit(blast.damage_type, blast.damage_power, blast.damage_recoil);
+                health.apply_hit(blast.damage_type, power, recoil);
             health.record_hit_from(center);
             info!(
                 "OW missile blast hit {} ({}) -{:.0} AP ({:.0}/{:.0}){}",
@@ -4713,8 +4762,9 @@ fn impact_blast_from_arise(arise_id: u32) -> Option<ImpactBlast> {
         return None;
     }
     let arise = &find(BULLET_BULLETARISE_BIN, arise_id)?.data;
-    let radius = find(BULLET_BULLETEXPLOSION_BIN, arise.bullet_id)
-        .map(|r| r.data.max_radius.max(r.data.init_radius))
+    let explosion = find(BULLET_BULLETEXPLOSION_BIN, arise.bullet_id).map(|r| r.data);
+    let radius = explosion
+        .map(|e| e.max_radius.max(e.init_radius))
         .or_else(|| find(BULLET_BULLETSTATUSERROR_BIN, arise.bullet_id).map(|r| r.data.hit_radius))
         .unwrap_or(0.0);
     if radius <= 0.0 {
@@ -4728,6 +4778,13 @@ fn impact_blast_from_arise(arise_id: u32) -> Option<ImpactBlast> {
     };
     Some(ImpactBlast {
         radius,
+        init_radius: explosion.map_or(radius, |e| e.init_radius),
+        damage_frame: explosion.map_or(0.0, |e| e.damage_frame),
+        damage_hit_count: explosion.map_or(0, |e| e.damage_hit_count),
+        min_effect_rate: explosion.map_or(100, |e| e.min_effect_rate),
+        flash_range: explosion.map_or(0.0, |e| e.flash_range),
+        flash_time: explosion.map_or(0.0, |e| e.flash_time),
+        wire_through: explosion.is_some_and(|e| e.b_wire_through != 0),
         damage_type: DamageType::from_raw(arise.damage_type),
         damage_power: arise.damage_power,
         damage_recoil: arise.damage_recoil,

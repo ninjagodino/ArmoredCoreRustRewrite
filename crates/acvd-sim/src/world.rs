@@ -451,7 +451,7 @@ impl SimWorld {
         events: &mut Vec<SimEvent>,
     ) {
         let attacker_team = self.acs.get(&attacker).map(|ac| ac.team);
-        let targets: Vec<NetId> = self
+        let targets: Vec<(NetId, Vec3)> = self
             .acs
             .iter()
             .filter(|(id, ac)| ac.alive && Some(**id) != direct)
@@ -461,19 +461,31 @@ impl SimWorld {
                     || attacker_team.is_none_or(|team| ac.team != team)
             })
             .filter(|(_, ac)| ac.position.distance(center) <= blast.radius + 5.5)
-            .map(|(id, _)| *id)
+            .map(|(id, ac)| (*id, ac.position))
             .collect();
-        for target in targets {
-            let _ = self.apply_hit(
-                target,
-                attacker,
-                blast.damage_type,
-                blast.damage_power,
-                blast.damage_recoil,
-                center,
-                tick,
-                events,
-            );
+        let hits = blast.explosion_hits();
+        for (target, position) in targets {
+            for &(hit_tick, scale) in &hits {
+                let radius = blast.explosion_radius_at(hit_tick);
+                if position.distance(center) > radius + 5.5 {
+                    continue;
+                }
+                let Some(outcome) = self.apply_hit(
+                    target,
+                    attacker,
+                    blast.damage_type,
+                    blast.damage_power * scale,
+                    blast.damage_recoil * scale,
+                    center,
+                    tick,
+                    events,
+                ) else {
+                    break;
+                };
+                if outcome.lethal {
+                    break;
+                }
+            }
         }
         for prop in self.destructibles.props_mut() {
             if !prop.broken && prop.center.distance(center) <= blast.radius + prop.radius {

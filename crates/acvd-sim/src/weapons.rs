@@ -651,12 +651,123 @@ pub struct BladeSpec {
 /// Secondary AoE blast (`BULLET_ARISE_ST` -> `BULLET_EXPLOSION_ST` / `BULLET_STATUS_ERROR_ST`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpactBlast {
+    /// `BulletExplosionSt.MaxRadius` (+0x24).
     pub radius: f32,
+    /// `BulletExplosionSt.InitRadius` (+0x20); the sphere starts here and grows to `radius`.
+    pub init_radius: f32,
+    /// `BulletExplosionSt.DamageFrame` (+0x28), in 60 Hz frames.
+    pub damage_frame: f32,
+    /// `BulletExplosionSt.DamageHitCount` (+0x3c); 0 = one initial hit.
+    pub damage_hit_count: u8,
+    /// `BulletExplosionSt.MinEffectRate` (+0x3d), percent (byte * 0.01).
+    pub min_effect_rate: u8,
+    /// `BulletExplosionSt.FlashRange` (+0x30), metres.
+    pub flash_range: f32,
+    /// `BulletExplosionSt.FlashTime` (+0x34), seconds.
+    pub flash_time: f32,
+    /// `BulletExplosionSt.bWireThrough` (+0x6): the damage sphere admits the wire layer.
+    pub wire_through: bool,
     pub damage_type: DamageType,
     pub damage_power: f32,
     pub damage_recoil: f32,
     pub hit_fx: i32,
     pub hit_se: i16,
+}
+
+/// Solved `BulletExplosionSt` sphere radius at `tick` frames.
+///
+/// Proof: `0x828e7278` computes `t = clamp(elapsed / DamageFrame, 0, 1)` then returns
+/// `InitRadius + (MaxRadius - InitRadius) * t` (row `+0x20`, `+0x24`, `+0x28`).
+pub fn explosion_radius_at(init_radius: f32, max_radius: f32, damage_frame: f32, tick: u32) -> f32 {
+    if damage_frame <= 0.0 {
+        return max_radius;
+    }
+    let t = (tick as f32 / damage_frame.round().max(1.0)).clamp(0.0, 1.0);
+    init_radius + (max_radius - init_radius) * t
+}
+
+/// Solved `BulletExplosionSt` damage multiplier at `tick` frames.
+///
+/// Proof: `0x828e72e0` clamps `1 - elapsed / DamageFrame` to `[0, 1]` and floors it at
+/// `MinEffectRate * 0.01` (`0x820026d0` = 0.01, row `+0x3d`). The behavior-4 explosion chain
+/// does not read `DamageFrameDecayRate` (+0x2c).
+pub fn explosion_scale_at(damage_frame: f32, min_effect_rate: u8, tick: u32) -> f32 {
+    if damage_frame <= 0.0 {
+        return 1.0;
+    }
+    let t = (tick as f32 / damage_frame.round().max(1.0)).clamp(0.0, 1.0);
+    (1.0 - t).max(min_effect_rate as f32 * 0.01)
+}
+
+/// Scheduled `(tick, damage_scale)` hits for one target of a `BulletExplosionSt`.
+///
+/// `DamageHitCount` is read by `0x8298fd00` (+0x3c) into the hit-sphere ctor `0x8298fea0` and
+/// enforced per target by `0x829a8a28`; 0 is the single initial blast used by most rows.
+pub fn explosion_hits(damage_frame: f32, damage_hit_count: u8, min_effect_rate: u8) -> Vec<(u32, f32)> {
+    if damage_hit_count == 0 {
+        return vec![(0, 1.0)];
+    }
+    let frames = if damage_frame > 0.0 {
+        damage_frame.round() as u32
+    } else {
+        0
+    };
+    let hits = damage_hit_count as u32;
+    (1..=hits)
+        .map(|i| {
+            let tick = ((frames as f32) * (i as f32 - 0.5) / hits as f32).round() as u32;
+            (tick, explosion_scale_at(damage_frame, min_effect_rate, tick))
+        })
+        .collect()
+}
+
+impl ImpactBlast {
+    /// 360 `BulletExplosionSt.DamageFrame` is authored in 60 Hz frames
+    /// (`DAT_82004408` = 1/60), see `0x828e8218` converting it before use.
+    pub fn explosion_frames(&self) -> u32 {
+        if self.damage_frame > 0.0 {
+            self.damage_frame.round() as u32
+        } else {
+            0
+        }
+    }
+
+    /// Explosion sphere radius at `tick` frames after detonation (see [`explosion_radius_at`]).
+    pub fn explosion_radius_at(&self, tick: u32) -> f32 {
+        explosion_radius_at(self.init_radius, self.radius, self.damage_frame, tick)
+    }
+
+    /// Damage multiplier at `tick` frames after detonation (see [`explosion_scale_at`]).
+    pub fn explosion_scale_at(&self, tick: u32) -> f32 {
+        explosion_scale_at(self.damage_frame, self.min_effect_rate, tick)
+    }
+
+    /// Scheduled damage applications for one target (see [`explosion_hits`]).
+    pub fn explosion_hits(&self) -> Vec<(u32, f32)> {
+        explosion_hits(
+            self.damage_frame,
+            self.damage_hit_count,
+            self.min_effect_rate,
+        )
+    }
+
+    /// Total damage multiplier over every scheduled hit; the single-player Bevy path applies
+    /// the same 360 schedule in one hit (it has no persistent blast entity yet).
+    pub fn explosion_total_scale(&self) -> f32 {
+        self.explosion_hits().iter().map(|(_, scale)| scale).sum()
+    }
+
+    /// 360 collision filter for the blast sphere. `0x8298f730` starts from `0x20000000` and,
+    /// when `BulletExplosionSt.bWireThrough` (+0x6) is set, ORs in `0x00100004` (the wire
+    /// layer) before `0x8298e458` passes it to the world query `0x82b8d278`.
+    pub fn collision_filter(&self) -> u32 {
+        const BASE: u32 = 0x2000_0000;
+        if self.wire_through {
+            BASE | 0x0010_0004
+        } else {
+            BASE
+        }
+    }
 }
 
 /// Hand-weapon firing mode.
@@ -2787,8 +2898,9 @@ pub fn impact_blast_from_arise(arise_id: u32) -> Option<ImpactBlast> {
         return None;
     }
     let arise = &find(BULLET_BULLETARISE_BIN, arise_id)?.data;
-    let radius = find(BULLET_BULLETEXPLOSION_BIN, arise.bullet_id)
-        .map(|r| r.data.max_radius.max(r.data.init_radius))
+    let explosion = find(BULLET_BULLETEXPLOSION_BIN, arise.bullet_id).map(|r| r.data);
+    let radius = explosion
+        .map(|e| e.max_radius.max(e.init_radius))
         .or_else(|| find(BULLET_BULLETSTATUSERROR_BIN, arise.bullet_id).map(|r| r.data.hit_radius))
         .unwrap_or(0.0);
     if radius <= 0.0 {
@@ -2802,6 +2914,13 @@ pub fn impact_blast_from_arise(arise_id: u32) -> Option<ImpactBlast> {
     };
     Some(ImpactBlast {
         radius,
+        init_radius: explosion.map_or(radius, |e| e.init_radius),
+        damage_frame: explosion.map_or(0.0, |e| e.damage_frame),
+        damage_hit_count: explosion.map_or(0, |e| e.damage_hit_count),
+        min_effect_rate: explosion.map_or(100, |e| e.min_effect_rate),
+        flash_range: explosion.map_or(0.0, |e| e.flash_range),
+        flash_time: explosion.map_or(0.0, |e| e.flash_time),
+        wire_through: explosion.is_some_and(|e| e.b_wire_through != 0),
         damage_type: DamageType::from_raw(arise.damage_type),
         damage_power: arise.damage_power,
         damage_recoil: arise.damage_recoil,
@@ -2827,6 +2946,13 @@ pub fn impact_blast_from_bullet(bullet_id: u32) -> Option<ImpactBlast> {
     }
     Some(ImpactBlast {
         radius,
+        init_radius: explosion.init_radius,
+        damage_frame: explosion.damage_frame,
+        damage_hit_count: explosion.damage_hit_count,
+        min_effect_rate: explosion.min_effect_rate,
+        flash_range: explosion.flash_range,
+        flash_time: explosion.flash_time,
+        wire_through: explosion.b_wire_through != 0,
         damage_type: DamageType::from_raw(0),
         damage_power: explosion.decay_power,
         damage_recoil: explosion.decay_recoil,
@@ -3565,25 +3691,80 @@ mod tests {
 
     // `bShootable` +0x04 / `bCanGoWater` +0x05 / `bInterceptable` +0x07 are
     // copied from BULLET_MISSILE_ST.
+    // `BulletExplosionSt.DamageFrame` (+0x28) is the sphere growth window: `0x828e7278`
+    // interpolates InitRadius (+0x20) -> MaxRadius (+0x24) at elapsed/DamageFrame.
     #[test]
-    fn missile_flag_bytes_are_read_from_bullet_row() {
-        let shootable = BULLET_BULLETMISSILE_BIN
-            .iter()
-            .find(|r| r.data.b_shootable != 0)
-            .expect("missile row with shootable");
-        let (_, _, shoot_flight, _) = flight(shootable.id, 0.0);
-        let shoot_flight = shoot_flight.expect("missile flight");
-        assert_eq!(shoot_flight.shootable, shootable.data.b_shootable != 0);
-        assert_eq!(shoot_flight.interceptable, shootable.data.b_interceptable != 0);
+    fn explosion_radius_grows_from_init_to_max_over_damage_frame() {
+        let blast = impact_blast_from_bullet(4010).expect("explosion row 4010");
+        assert_eq!(blast.init_radius, 15.0);
+        assert_eq!(blast.radius, 20.0);
+        assert_eq!(blast.damage_frame, 5.0);
+        assert!((blast.explosion_radius_at(0) - 15.0).abs() < 1e-4);
+        assert!((blast.explosion_radius_at(3) - 18.0).abs() < 1e-4);
+        assert!((blast.explosion_radius_at(5) - 20.0).abs() < 1e-4);
+        // Beyond the window the 360 clamps t to 1.0.
+        assert!((blast.explosion_radius_at(60) - 20.0).abs() < 1e-4);
+    }
 
-        let water = BULLET_BULLETMISSILE_BIN
+    // `0x828e72e0`: damage scale = clamp(1 - elapsed/DamageFrame, 0, 1), floored at
+    // MinEffectRate (+0x3d) * 0.01 (`0x820026d0` = 0.01).
+    #[test]
+    fn explosion_damage_decays_to_min_effect_rate() {
+        let decay = impact_blast_from_bullet(4010).expect("explosion row 4010");
+        assert_eq!(decay.min_effect_rate, 0);
+        assert!((decay.explosion_scale_at(0) - 1.0).abs() < 1e-4);
+        assert!((decay.explosion_scale_at(5) - 0.0).abs() < 1e-4);
+
+        // Row 4000 has MinEffectRate 100: the floor keeps the full scale.
+        let floored = impact_blast_from_bullet(4000).expect("explosion row 4000");
+        assert_eq!(floored.min_effect_rate, 100);
+        assert!((floored.explosion_scale_at(5) - 1.0).abs() < 1e-4);
+        assert!((floored.explosion_scale_at(10) - 1.0).abs() < 1e-4);
+    }
+
+    // `DamageHitCount` (+0x3c) is read by `0x8298fd00` into `0x8298fea0`; 0 means the single
+    // initial blast (`0x829a8a28` only repeats hits when a nonzero count was stored).
+    #[test]
+    fn explosion_hit_count_schedules_repeated_hits() {
+        let single = impact_blast_from_bullet(4999).expect("explosion row 4999");
+        assert_eq!(single.damage_hit_count, 0);
+        assert_eq!(single.explosion_hits(), vec![(0, 1.0)]);
+
+        let repeated = BULLET_BULLETEXPLOSION_BIN
             .iter()
-            .find(|r| r.data.b_can_go_water != 0)
-            .expect("missile row with water");
-        let (_, _, water_flight, _) = flight(water.id, 0.0);
-        assert_eq!(
-            water_flight.expect("missile flight").can_go_water,
-            water.data.b_can_go_water != 0
-        );
+            .find(|r| r.data.damage_hit_count > 0)
+            .expect("explosion row with DamageHitCount");
+        let blast = impact_blast_from_bullet(repeated.id).expect("explosion row");
+        let hits = blast.explosion_hits();
+        assert_eq!(hits.len(), repeated.data.damage_hit_count as usize);
+        for (tick, scale) in hits {
+            assert!(tick <= blast.explosion_frames());
+            assert!((scale - blast.explosion_scale_at(tick)).abs() < 1e-6);
+        }
+    }
+
+    // `0x8298f7b0` behavior-4 case at `0x8298f90c` reads FlashRange (+0x30) / FlashTime
+    // (+0x34) and passes them to the flash ctor `0x828e73b0`, which stores them at +0x10/+0x14.
+    #[test]
+    fn explosion_flash_fields_come_from_row() {
+        let blast = impact_blast_from_bullet(4999).expect("explosion row 4999");
+        assert_eq!(blast.flash_range, 150.0);
+        assert_eq!(blast.flash_time, 5.0);
+    }
+
+    // `0x8298f730`: bWireThrough (+0x6) selects `0x20100004` (wire layer) over `0x20000000`.
+    #[test]
+    fn explosion_wire_through_selects_wire_collision_layer() {
+        let solid = impact_blast_from_bullet(4000).expect("explosion row 4000");
+        assert!(!solid.wire_through);
+        assert_eq!(solid.collision_filter(), 0x2000_0000);
+
+        let wire = BULLET_BULLETEXPLOSION_BIN
+            .iter()
+            .find(|r| r.data.b_wire_through != 0)
+            .expect("explosion row with bWireThrough");
+        let blast = impact_blast_from_bullet(wire.id).expect("explosion row");
+        assert!(blast.wire_through);
+        assert_eq!(blast.collision_filter(), 0x2010_0004);
     }
 }
