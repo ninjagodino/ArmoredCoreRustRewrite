@@ -11,6 +11,7 @@
 //! predictor, and the network visual projectiles all step the pieces here.
 
 use acvd_data::generated::ac_unit::AcAssemblyDesignSt;
+use acvd_data::generated::ai::AiacWeaponChipParameter;
 use acvd_data::generated::bullet::{
     BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN, BULLET_BULLETENERGY_BIN,
     BULLET_BULLETEXPLOSION_BIN, BULLET_BULLETMISSILE_BIN, BULLET_BULLETRIGID_BIN,
@@ -609,6 +610,104 @@ impl EnemyWeaponSpec {
     }
 }
 
+/// `AIAC_WEAPON_CHIP_PARAMETER` row ids selected by `AC_AI_PARAM_ST::wep_ctrl_lv_*`
+/// (`param/acaiparam.bin`; every shipped row stores 110/210/310/410/510/610/710).
+/// `MTAiWeaponState` (`0x823c7ff0`) resolves the selected row through ParamFile id 0x59
+/// (`0x82330db8`, `0x8239fc28`) and copies its 0x40 bytes into each per-weapon
+/// `AiWeaponCapability` slot at `+0x118` (getter `0x823c7638`).
+pub const AIAC_WEAPON_CHIP_RIFLE: u32 = 110;
+pub const AIAC_WEAPON_CHIP_CHARGE: u32 = 210;
+pub const AIAC_WEAPON_CHIP_MISSILE: u32 = 310;
+pub const AIAC_WEAPON_CHIP_RIGID_BLADE: u32 = 410;
+pub const AIAC_WEAPON_CHIP_EN_BLADE: u32 = 510;
+pub const AIAC_WEAPON_CHIP_LOCKABLE_SNIPE: u32 = 610;
+pub const AIAC_WEAPON_CHIP_NOLOCK_SNIPE: u32 = 710;
+
+/// One `AIAC_WEAPON_CHIP_PARAMETER` row (`airesource/AIAcWeaponChipParameter.bin`,
+/// `system/paramlist.xml` resource 89 / ParamFile id 0x59) reduced to the columns the
+/// 360 AI weapon controller exposes to its scripts.
+///
+/// Script getters: `0x8368e160` `GetFlashPanicType`, `0x8368e260` `GetNoHitRate`,
+/// `0x8368e2c8` `GetNoShootTimeMin`, `0x8368e330` `GetNoShootTimeMax`,
+/// `0x8368e398` `GetNoHitRadius`, `0x8368e468` `GetPurgeDist`, `0x8368e878`
+/// `GetChargeRate`, `0x8368eae8` `GetSnipeCheckType`. Terminal use:
+/// `script/include/OpBuilder.lua` / `DefaultMemberAI.lua`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EnemyWeaponChip {
+    /// `type_flash_panic` +0x01 (`GetFlashPanicType`): 0 nothing, 1 conditional call,
+    /// 2 call, 3 flash-auto (`FLASH_ERROR_SHOOT_TYPE_*`, `constdefine.lua:111-114`).
+    pub type_flash_panic: u8,
+    /// `nohit_rate` +0x03 [0..100] (`GetNoHitRate`): percent chance that a shot is a
+    /// deliberate miss (`Op_ShootNoHit`).
+    pub nohit_rate: u8,
+    /// `no_shoot_min` +0x18 [s] (`GetNoShootTimeMin`): minimum idle between shots.
+    pub no_shoot_min: f32,
+    /// `no_shoot_max` +0x1c [s] (`GetNoShootTimeMax`): maximum idle between shots;
+    /// `0` skips the `Op_Nothing` wait.
+    pub no_shoot_max: f32,
+    /// `nohit_rad` +0x20 [m] (`GetNoHitRadius`): deliberate-miss radius passed to
+    /// `CreateShootNoHit(..., radius, 99)`.
+    pub nohit_rad: f32,
+    /// `purge_dist` +0x24 [m] (`GetPurgeDist`): `WeaponPurge()` + `Unaim()` when the
+    /// target closes inside this distance; `0` disables.
+    pub purge_dist: f32,
+    /// `charge_rate` +0x30 [0..100] (`GetChargeRate`): charge fraction required by
+    /// `CreateShootCharge(..., chargeRate)`.
+    pub charge_rate: u8,
+    /// `snipe_check_type` +0x37 (`GetSnipeCheckType`): `1` requires
+    /// `IsSideWeaponLosOk` before the snipe stance may aim.
+    pub snipe_check_type: u8,
+}
+
+impl EnemyWeaponChip {
+    /// Copies one generated `AIAC_WEAPON_CHIP_PARAMETER` row (0x40 bytes).
+    pub fn from_row(row: &AiacWeaponChipParameter) -> Self {
+        Self {
+            type_flash_panic: row.type_flash_panic,
+            nohit_rate: row.nohit_rate,
+            no_shoot_min: row.no_shoot_min,
+            no_shoot_max: row.no_shoot_max,
+            nohit_rad: row.nohit_rad,
+            purge_dist: row.purge_dist,
+            charge_rate: row.charge_rate,
+            snipe_check_type: row.snipe_check_type,
+        }
+    }
+
+    /// `OpBuilder.lua:6-7` / `DefaultMemberAI.lua:154-158`: with `no_shoot_max > 0` the
+    /// layer runs `Op_Nothing(..., no_shoot_min, no_shoot_max, 1)`. `roll` is [0, 1).
+    pub fn no_shoot_wait(&self, roll: f32) -> f32 {
+        if self.no_shoot_max <= 0.0 {
+            return 0.0;
+        }
+        let lo = self.no_shoot_min.min(self.no_shoot_max);
+        let hi = self.no_shoot_min.max(self.no_shoot_max);
+        lo + (hi - lo) * roll.clamp(0.0, 1.0)
+    }
+
+    /// `OpBuilder.lua:9-10`: `RandomRangeInt(1,100) <= nohit_prob` -> `Op_ShootNoHit`.
+    /// `roll` is the 1..=100 integer the 360 draws.
+    pub fn rolls_miss(&self, roll: u32) -> bool {
+        self.nohit_rate > 0 && roll.clamp(1, 100) <= u32::from(self.nohit_rate)
+    }
+
+    /// `OpBuilder.lua:55-57`: `distTarget < chip.purge_dist` -> `WeaponPurge()`.
+    pub fn should_purge(&self, distance: f32) -> bool {
+        self.purge_dist > 0.0 && distance < self.purge_dist
+    }
+
+    /// `DefaultMemberAI.lua:160` / `operations.lua:465-470`: the charge fraction passed
+    /// to `CreateShootCharge(..., chargeRate)` as [0..1].
+    pub fn required_charge(&self) -> f32 {
+        f32::from(self.charge_rate.min(100)) / 100.0
+    }
+
+    /// `OpBuilder.lua:78-79`: `chip.snipeCheckType == 1` -> `IsSideWeaponLosOk`.
+    pub fn requires_side_los(&self) -> bool {
+        self.snipe_check_type == 1
+    }
+}
+
 fn yaw_pitch(dir: Vec3) -> (f32, f32) {
     (dir.x.atan2(dir.z), dir.y.atan2(dir.x.hypot(dir.z)))
 }
@@ -703,7 +802,11 @@ pub fn explosion_scale_at(damage_frame: f32, min_effect_rate: u8, tick: u32) -> 
 ///
 /// `DamageHitCount` is read by `0x8298fd00` (+0x3c) into the hit-sphere ctor `0x8298fea0` and
 /// enforced per target by `0x829a8a28`; 0 is the single initial blast used by most rows.
-pub fn explosion_hits(damage_frame: f32, damage_hit_count: u8, min_effect_rate: u8) -> Vec<(u32, f32)> {
+pub fn explosion_hits(
+    damage_frame: f32,
+    damage_hit_count: u8,
+    min_effect_rate: u8,
+) -> Vec<(u32, f32)> {
     if damage_hit_count == 0 {
         return vec![(0, 1.0)];
     }
@@ -716,7 +819,10 @@ pub fn explosion_hits(damage_frame: f32, damage_hit_count: u8, min_effect_rate: 
     (1..=hits)
         .map(|i| {
             let tick = ((frames as f32) * (i as f32 - 0.5) / hits as f32).round() as u32;
-            (tick, explosion_scale_at(damage_frame, min_effect_rate, tick))
+            (
+                tick,
+                explosion_scale_at(damage_frame, min_effect_rate, tick),
+            )
         })
         .collect()
 }
@@ -2141,7 +2247,8 @@ fn turn_toward(dir: Vec3, to: Vec3, deg_s: f32) -> Vec3 {
 }
 
 impl Missile {
-    pub fn from_shot(shot: &Shot, owner: NetId) -> Self {        let gun = &shot.gun;
+    pub fn from_shot(shot: &Shot, owner: NetId) -> Self {
+        let gun = &shot.gun;
         let flight = gun.missile_flight.unwrap_or_default();
         let max_life = ((flight.accel_end_frame + 120.0) / TICK_RATE).clamp(5.0, 14.0);
         let perf_scale = if flight.perf_random_rate > 0.0 {
@@ -2424,7 +2531,11 @@ impl Missile {
                 let mut rng = Pcg32::new(u64::from(phase) ^ u64::from(self.seed), 0x5EED_5EED);
                 let yaw = rng.next_f32() * std::f32::consts::TAU;
                 let pitch = (rng.next_f32() - 0.5) * 1.2;
-                let desired = Vec3::new(yaw.cos() * pitch.cos(), pitch.sin(), yaw.sin() * pitch.cos());
+                let desired = Vec3::new(
+                    yaw.cos() * pitch.cos(),
+                    pitch.sin(),
+                    yaw.sin() * pitch.cos(),
+                );
                 dir = turn_toward(
                     dir,
                     desired.normalize_or(dir),
@@ -3040,6 +3151,70 @@ mod tests {
         // `0x82958918`: positive count selects `poly_id + count`.
         assert_eq!(spec.weapon_poly_count, 1);
         assert_eq!(spec.mesh_id(0), 102);
+    }
+
+    fn aiac_chip(id: u32) -> EnemyWeaponChip {
+        let row = find(
+            acvd_data::generated::ai::AIRESOURCE_AI_AC_WEAPON_CHIP_PARAMETER_BIN,
+            id,
+        )
+        .expect("AIAC weapon chip row");
+        EnemyWeaponChip::from_row(&row.data)
+    }
+
+    #[test]
+    fn enemy_weapon_chip_row_110_matches_360_getters() {
+        // ParamFile id 0x59 row getter `0x82330db8`; `MTAiWeaponState` copy `0x823c7ff0`
+        // (0x40 bytes); script getters `0x8368e160..0x8368eae8`.
+        let chip = aiac_chip(AIAC_WEAPON_CHIP_RIFLE);
+        assert_eq!(chip.type_flash_panic, 3, "GetFlashPanicType 0x8368e160");
+        assert_eq!(chip.nohit_rate, 50, "GetNoHitRate 0x8368e260");
+        assert_eq!(chip.no_shoot_min, 0.5, "GetNoShootTimeMin 0x8368e2c8");
+        assert_eq!(chip.no_shoot_max, 0.5, "GetNoShootTimeMax 0x8368e330");
+        assert_eq!(chip.nohit_rad, 15.0, "GetNoHitRadius 0x8368e398");
+        assert_eq!(chip.purge_dist, 0.0, "GetPurgeDist 0x8368e468");
+        assert_eq!(chip.charge_rate, 0, "GetChargeRate 0x8368e878");
+        assert_eq!(chip.snipe_check_type, 0, "GetSnipeCheckType 0x8368eae8");
+    }
+
+    #[test]
+    fn enemy_weapon_chip_charge_purge_and_snipe_rows() {
+        // Row 210 (charge): `charge_rate` 100 -> required charge fraction 1.0.
+        let charge = aiac_chip(AIAC_WEAPON_CHIP_CHARGE);
+        assert_eq!(charge.charge_rate, 100);
+        assert!((charge.required_charge() - 1.0).abs() < 1e-6);
+        // Row 710 (no-lock stance): `purge_dist` 70 m, `snipe_check_type` 1.
+        let stance = aiac_chip(AIAC_WEAPON_CHIP_NOLOCK_SNIPE);
+        assert_eq!(stance.purge_dist, 70.0);
+        assert!(stance.should_purge(69.9));
+        assert!(!stance.should_purge(70.0));
+        assert!(stance.requires_side_los());
+        assert!(stance.rolls_miss(50), "row 710 nohit_rate 50");
+        let rifle = aiac_chip(AIAC_WEAPON_CHIP_RIFLE);
+        assert!(!rifle.should_purge(0.0), "row 110 disables purge");
+        assert!(!rifle.requires_side_los());
+    }
+
+    #[test]
+    fn enemy_weapon_chip_no_shoot_and_miss_gates() {
+        let mut chip = aiac_chip(AIAC_WEAPON_CHIP_RIFLE);
+        // `Op_Nothing` draws in [min, max]; roll 0 -> 0.5 s, roll 1 -> 0.5 s (row 110).
+        assert!((chip.no_shoot_wait(0.0) - 0.5).abs() < 1e-6);
+        assert!((chip.no_shoot_wait(1.0) - 0.5).abs() < 1e-6);
+        chip.no_shoot_min = 0.2;
+        chip.no_shoot_max = 0.6;
+        assert!((chip.no_shoot_wait(0.0) - 0.2).abs() < 1e-6);
+        assert!((chip.no_shoot_wait(1.0) - 0.6).abs() < 1e-6);
+        chip.no_shoot_max = 0.0;
+        assert_eq!(chip.no_shoot_wait(0.5), 0.0, "0 disables Op_Nothing");
+        // `RandomRangeInt(1,100) <= nohit_prob`.
+        chip.nohit_rate = 20;
+        assert!(chip.rolls_miss(1));
+        assert!(chip.rolls_miss(20));
+        assert!(!chip.rolls_miss(21));
+        assert!(!chip.rolls_miss(100));
+        chip.nohit_rate = 0;
+        assert!(!chip.rolls_miss(1));
     }
 
     #[test]
@@ -3667,8 +3842,16 @@ mod tests {
             velocity_heading.step_tick(None);
         }
         let a = Vec3::new(locked_heading.velocity.x, 0.0, locked_heading.velocity.z).length();
-        let b = Vec3::new(velocity_heading.velocity.x, 0.0, velocity_heading.velocity.z).length();
-        assert!(a > b + 1e-3, "fixed heading {a} should exceed velocity heading {b}");
+        let b = Vec3::new(
+            velocity_heading.velocity.x,
+            0.0,
+            velocity_heading.velocity.z,
+        )
+        .length();
+        assert!(
+            a > b + 1e-3,
+            "fixed heading {a} should exceed velocity heading {b}"
+        );
     }
 
     // `StdActID` +0x40: straight action ignores the target.

@@ -11,12 +11,18 @@
 
 use acvd_data::find;
 use acvd_data::generated::ac_unit::AcAssemblyDesignSt;
+use acvd_data::generated::ai::AIRESOURCE_AI_AC_WEAPON_CHIP_PARAMETER_BIN;
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::enemy::{
     ENEMY_ENEMYBASICPARAM_BIN, ENEMY_ENEMYCOMMON_BIN, ENEMY_ENEMYHERIBEHAVIORPARAM_BIN,
     ENEMY_ENEMYMECHBEHAVIORPARAM_BIN, ENEMY_ENEMYPERFORMANCEPARAM_BIN, ENEMY_ENEMYWEAPON_BIN,
 };
-use acvd_sim::weapons::{EnemyBulletDirMode, EnemyWeaponSpec};
+use acvd_sim::damage::DamageType;
+use acvd_sim::weapons::{
+    EnemyBulletDirMode, EnemyWeaponChip, EnemyWeaponSpec, AIAC_WEAPON_CHIP_CHARGE,
+    AIAC_WEAPON_CHIP_EN_BLADE, AIAC_WEAPON_CHIP_LOCKABLE_SNIPE, AIAC_WEAPON_CHIP_MISSILE,
+    AIAC_WEAPON_CHIP_NOLOCK_SNIPE, AIAC_WEAPON_CHIP_RIFLE, AIAC_WEAPON_CHIP_RIGID_BLADE,
+};
 use bevy::audio::AudioSource;
 use bevy::prelude::*;
 
@@ -27,7 +33,7 @@ use crate::map::MapNav;
 use crate::pose::NpcMotion;
 use crate::sound::Cues;
 use crate::targets::{enemy_param_id, EnemyAnim, Target, TargetHealth};
-use crate::weapons::{self, Armament, EnemyParts, Gun, Kind, Tracers};
+use crate::weapons::{self, Armament, EnemyParts, FireMode, Gun, Kind, Tracers};
 
 const TICK_RATE: f32 = 60.0;
 const KMH_TO_MS: f32 = 1.0 / 3.6;
@@ -35,6 +41,49 @@ const KMH_TO_MS: f32 = 1.0 / 3.6;
 const FORWARD: Vec3 = Vec3::NEG_Z;
 /// Approximate waist/center height of the player AC aimed at by enemies.
 const PLAYER_AIM_Y: f32 = 4.5;
+
+/// Weapon category -> `AIAC_WEAPON_CHIP_PARAMETER` row.
+///
+/// `AC_AI_PARAM_ST::wep_ctrl_lv_*` (`param/acaiparam.bin`, every shipped row:
+/// 110 rifle / 210 charge / 310 missile / 410 rigid blade / 510 EN blade / 610 lockable
+/// stance / 710 no-lock stance) supplies the row id per AI weapon category. The 360
+/// `MTAiWeaponState` ctor `0x823c7ff0` resolves the id through `0x8239fc28` ->
+/// ParamFile id 0x59 (`0x82330db8`) and copies the 0x40-byte row into the per-weapon
+/// `AiWeaponCapability` slot; the getter `0x823c7638` hands the slot to the AI.
+fn chip_for_gun(gun: &Gun) -> EnemyWeaponChip {
+    let row = if gun.kind == Kind::Blade {
+        if matches!(gun.damage_type, DamageType::Te | DamageType::Ce) {
+            AIAC_WEAPON_CHIP_EN_BLADE
+        } else {
+            AIAC_WEAPON_CHIP_RIGID_BLADE
+        }
+    } else if gun.is_missile || gun.kind == Kind::Missile {
+        AIAC_WEAPON_CHIP_MISSILE
+    } else if gun.fire_mode == FireMode::Charge {
+        AIAC_WEAPON_CHIP_CHARGE
+    } else if gun.stance {
+        if gun.weapon_lock_max > 0 {
+            AIAC_WEAPON_CHIP_LOCKABLE_SNIPE
+        } else {
+            AIAC_WEAPON_CHIP_NOLOCK_SNIPE
+        }
+    } else {
+        AIAC_WEAPON_CHIP_RIFLE
+    };
+    find(AIRESOURCE_AI_AC_WEAPON_CHIP_PARAMETER_BIN, row)
+        .map(|r| EnemyWeaponChip::from_row(&r.data))
+        .unwrap_or_default()
+}
+
+fn xorshift_f32(state: &mut u32) -> f32 {
+    // xorshift32 -> [0, 1)
+    let mut x = (*state).max(1);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    (x & 0x00ff_ffff) as f32 / 16_777_216.0
+}
 
 /// Behavioral archetype matching the AC TEST Lua scripts in `private/lua360/`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +122,13 @@ pub struct AiWeaponSlot {
     pub gun: Gun,
     /// `ENEMY_WEAPON_ST` firing/animation columns (`0x82950300..0x82950688`).
     pub spec: EnemyWeaponSpec,
+    /// `AIAC_WEAPON_CHIP_PARAMETER` row for this weapon's AI category (`0x823c7ff0` ->
+    /// `0x823c7638`; `wep_ctrl_lv_*` in `ACAIPARAM`).
+    pub chip: EnemyWeaponChip,
+    /// Seconds of `Op_Nothing` idle left before the next shot (`chip.no_shoot_min/max`).
+    pub chip_wait_timer: f32,
+    /// `WeaponPurge()` fired because the target closed inside `chip.purge_dist`.
+    pub purged: bool,
     pub min_range: f32,
     pub max_range: f32,
     /// Maximum horizontal aim error (degrees) required before pulling the trigger (`GetMuzzleOuterAngle`).
@@ -112,6 +168,9 @@ impl AiWeaponSlot {
             role,
             gun,
             spec,
+            chip: chip_for_gun(&gun),
+            chip_wait_timer: 0.0,
+            purged: false,
             min_range,
             max_range,
             muzzle_cone_deg,
@@ -493,18 +552,14 @@ impl EnemyAi {
     }
 
     fn next_rand(&mut self) -> f32 {
-        // xorshift32 -> [0, 1)
-        let mut x = self.rng.max(1);
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng = x;
-        (x & 0x00ff_ffff) as f32 / 16_777_216.0
+        xorshift_f32(&mut self.rng)
     }
 
     /// Steps AI perception, movement intent, facing turn, and weapon firing for `dt` seconds.
     /// `has_los` is the result of `Collision::has_los(..., RayFilter::AiLos)` (`LockCheckRay`
-    /// mode 2 `0x829c5cd0` -> `0x829aacb8` `!b_look_line_penetrate`).
+    /// mode 2 `0x829c5cd0` -> `0x829aacb8` `!b_look_line_penetrate`). `side_los` is
+    /// `IsSideWeaponLosOk` for stance weapons (`chip.snipe_check_type == 1`,
+    /// `OpBuilder.lua:78-79`).
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -513,6 +568,7 @@ impl EnemyAi {
         player_vel: Vec3,
         player_alive: bool,
         has_los: bool,
+        side_los: bool,
         health: &TargetHealth,
         dt: f32,
     ) -> AiStepOutput {
@@ -523,6 +579,7 @@ impl EnemyAi {
             slot.gun.cooldown = (slot.gun.cooldown - frames).max(0.0);
             slot.burst_timer = (slot.burst_timer - frames).max(0.0);
             slot.wait_timer = (slot.wait_timer - dt).max(0.0);
+            slot.chip_wait_timer = (slot.chip_wait_timer - dt).max(0.0);
         }
 
         if health.destroyed || !player_alive || self.elapsed < self.start_stop_secs {
@@ -850,6 +907,7 @@ impl EnemyAi {
             };
             let origin_base = pos + Vec3::Y * self.muzzle_height;
             let aim_target = player_pos + Vec3::Y * PLAYER_AIM_Y;
+            let mut weapon_rng = self.rng;
 
             for slot in &mut self.weapons {
                 slot.stiff_timer = (slot.stiff_timer - dt).max(0.0);
@@ -865,6 +923,16 @@ impl EnemyAi {
                 {
                     continue;
                 }
+                // `OpBuilder.lua:55-57`: target inside `purge_dist` -> `WeaponPurge()`
+                // + `Unaim()`; the weapon stays discarded.
+                if !slot.purged && slot.chip.should_purge(dist_3d) {
+                    slot.purged = true;
+                    slot.burst_left = 0;
+                    slot.snipe_ready = false;
+                }
+                if slot.purged {
+                    continue;
+                }
                 let in_range = dist_3d >= slot.min_range && dist_3d <= slot.max_range;
                 let aimed = outer_angle_deg <= slot.muzzle_cone_deg;
                 let spec = slot.spec;
@@ -878,8 +946,19 @@ impl EnemyAi {
                 let target_dir = (aim_point - origin_base).normalize_or_zero();
                 // `0x8296a380` / `0x8296ab88`: cone and force-bend acceptance.
                 let cone_ok = spec.aim_within_cone(new_forward, target_dir);
-                let ready =
-                    (slot.gun.cooldown <= 0.0 && slot.wait_timer <= 0.0) || slot.equip_auto_pending;
+                // `Op_Nothing` (`chip.no_shoot_min/max`), `CreateShootCharge` hold, and
+                // the normal reload/equip wait.
+                let ready = (slot.gun.cooldown <= 0.0
+                    && slot.wait_timer <= 0.0
+                    && slot.chip_wait_timer <= 0.0)
+                    || slot.equip_auto_pending;
+                let charge_delay = if slot.gun.fire_mode == FireMode::Charge {
+                    // `gun.charge_time` is authored in 60 Hz ticks; `required_charge`
+                    // is the `GetChargeRate` fraction (row 210 = 1.0).
+                    slot.gun.charge_time * slot.chip.required_charge()
+                } else {
+                    0.0
+                };
 
                 // Start a new burst when ready.
                 if slot.burst_left == 0
@@ -892,7 +971,9 @@ impl EnemyAi {
                     slot.burst_left = slot
                         .burst_shots
                         .min(slot.gun.remaining.min(u8::MAX as u16) as u8);
-                    slot.burst_timer = 0.0;
+                    // `CreateShootCharge(reload, needLOS, chargeRate)` holds the first
+                    // round for the authored charge fraction.
+                    slot.burst_timer = charge_delay;
                     slot.equip_auto_pending = false;
                 }
 
@@ -914,6 +995,12 @@ impl EnemyAi {
 
                     // `0x829e6810`: snipe-position follow clamps yaw/pitch per frame.
                     let follow_mode = spec.b_use_snipe_pos_follow_mode;
+                    // `OpBuilder.lua:78-79`: `snipeCheckType == 1` requires
+                    // `IsSideWeaponLosOk(context, weapon_id)` before the stance may aim.
+                    if follow_mode && slot.chip.requires_side_los() && !side_los {
+                        slot.snipe_ready = false;
+                        continue;
+                    }
                     if follow_mode {
                         let (ty, tp) = yaw_pitch_of(target);
                         let goal = Vec2::new(ty, tp);
@@ -973,6 +1060,23 @@ impl EnemyAi {
                     // `0x8296ab88`: clamp the direction into the force-bend envelope.
                     aim_dir = spec.bend_aim(new_forward, aim_dir);
 
+                    // `OpBuilder.lua:9-10`: `RandomRangeInt(1,100) <= nohit_prob` fires
+                    // `Op_ShootNoHit` with `nohit_rad` metres of target-point error.
+                    let miss_roll = 1 + (xorshift_f32(&mut weapon_rng) * 100.0) as u32;
+                    let deliberate_miss = slot.chip.rolls_miss(miss_roll);
+                    if deliberate_miss && slot.chip.nohit_rad > 0.0 && aim_dir != Vec3::ZERO {
+                        let ang = xorshift_f32(&mut weapon_rng) * std::f32::consts::TAU;
+                        let frac = xorshift_f32(&mut weapon_rng).sqrt();
+                        let mut right = aim_dir.cross(Vec3::Y).normalize_or_zero();
+                        if right == Vec3::ZERO {
+                            right = Vec3::X;
+                        }
+                        let up = right.cross(aim_dir).normalize_or_zero();
+                        let inv = slot.chip.nohit_rad * frac / dist_3d.max(1.0);
+                        aim_dir = (aim_dir + right * (ang.cos() * inv) + up * (ang.sin() * inv))
+                            .normalize_or_zero();
+                    }
+
                     if aim_dir != Vec3::ZERO {
                         let offset_side = match slot.role {
                             WeaponRole::Main => 1.2,
@@ -997,14 +1101,23 @@ impl EnemyAi {
                         slot.shot_index = slot.shot_index.wrapping_add(1);
                         slot.stiff_timer = spec.stiff_frames() / TICK_RATE;
                         if slot.burst_left > 0 {
-                            slot.burst_timer = slot.gun.burst_interval.max(4.0);
+                            slot.burst_timer = if charge_delay > 0.0 {
+                                charge_delay
+                            } else {
+                                slot.gun.burst_interval.max(4.0)
+                            };
                         } else {
                             slot.gun.cooldown = slot.gun.reload_time.max(15.0);
                             slot.wait_timer = slot.shoot_wait_secs;
+                            // `Op_Nothing`: idle `no_shoot_min..max` seconds before the
+                            // next burst (`0` disables).
+                            slot.chip_wait_timer =
+                                slot.chip.no_shoot_wait(xorshift_f32(&mut weapon_rng));
                         }
                     }
                 }
             }
+            self.rng = weapon_rng;
         } else {
             for slot in &mut self.weapons {
                 slot.lock_timer = 0.0;
@@ -1168,12 +1281,23 @@ pub fn update(
             player_pos + Vec3::Y * PLAYER_AIM_Y,
             RayFilter::AiLos,
         );
+        // `IsSideWeaponLosOk`: stance weapons (`chip.snipe_check_type == 1`) check LOS
+        // from the side weapon rather than the body center.
+        let side_origin = tf.translation
+            + Vec3::Y * ai.muzzle_height
+            + Quat::from_rotation_y(ai.yaw) * Vec3::X * 2.5;
+        let side_los = collision.has_los(
+            side_origin,
+            player_pos + Vec3::Y * PLAYER_AIM_Y,
+            RayFilter::AiLos,
+        );
         let out = ai.step(
             tf.translation,
             player_pos,
             player_vel,
             player_alive,
             has_los,
+            side_los,
             health,
             dt,
         );
@@ -1361,6 +1485,7 @@ mod tests {
                 Vec3::ZERO,
                 true,
                 true,
+                true,
                 &hp,
                 1.0 / 60.0,
             );
@@ -1392,6 +1517,7 @@ mod tests {
                 Vec3::ZERO,
                 true,
                 true,
+                true,
                 &hp,
                 1.0 / 30.0,
             );
@@ -1405,6 +1531,7 @@ mod tests {
             Vec3::ZERO,
             Vec3::new(0.0, 0.0, -2000.0),
             Vec3::ZERO,
+            true,
             true,
             true,
             &hp,
@@ -1462,6 +1589,7 @@ mod tests {
                 Vec3::ZERO,
                 true,
                 true,
+                true,
                 &hp,
                 1.0 / 30.0,
             );
@@ -1487,6 +1615,7 @@ mod tests {
                 Vec3::ZERO,
                 Vec3::new(0.0, 0.0, -40.0),
                 Vec3::ZERO,
+                true,
                 true,
                 true,
                 &hp,
@@ -1530,6 +1659,7 @@ mod tests {
                     Vec3::ZERO,
                     true,
                     true,
+                    true,
                     &hp,
                     1.0 / 30.0,
                 );
@@ -1542,6 +1672,229 @@ mod tests {
             assert!(moved, "test AC {design_id} should move/strafe");
             assert!(fired >= 1, "test AC {design_id} should fire at player");
         }
+    }
+
+    #[test]
+    fn ai_chip_no_hit_rate_offsets_deliberate_miss() {
+        // `OpBuilder.lua:9-10` + `DefaultMemberAI.lua:162-178`: `GetNoHitRate` (0x8368e260)
+        // gates `Op_ShootNoHit`, whose radius is `GetNoHitRadius` (0x8368e398).
+        let Some(parts) = load_enemy_parts() else {
+            return;
+        };
+        let hp = TargetHealth::from_enemy("e1020");
+        let mut tank = EnemyAi::for_enemy("e1020", Vec3::ZERO, 0.0, &parts);
+        tank.weapons[0].chip.nohit_rate = 100;
+        tank.weapons[0].chip.nohit_rad = 30.0;
+        tank.weapons[0].chip.no_shoot_max = 0.0;
+        tank.weapons[0].gun.reload_time = 0.0;
+        tank.weapons[0].spec.bullet_dir_max_target_point_radius = 0;
+        tank.weapons[0].spec.bullet_snipe_pos_direction_rate = 0;
+        tank.weapons[0].spec.bullet_dir_zero_error_lock_frame = 0;
+        tank.weapons[0].spec.b_use_snipe_pos_follow_mode = false;
+        tank.weapons[0].spec.weapon_lock_dir = true;
+        tank.weapons[0].spec.shoot_force_bend_side_angle = 0;
+        tank.weapons[0].spec.shoot_force_bend_length_angle = 0;
+        let mut shot = None;
+        for _ in 0..120 {
+            let out = tank.step(
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, -120.0),
+                Vec3::ZERO,
+                true,
+                true,
+                true,
+                &hp,
+                1.0 / 60.0,
+            );
+            if let Some(s) = out.shots.first() {
+                shot = Some(*s);
+                break;
+            }
+        }
+        let shot = shot.expect("tank fires");
+        let origin_base = Vec3::Y * tank.muzzle_height;
+        let exact = (Vec3::new(0.0, PLAYER_AIM_Y, -120.0) - origin_base).normalize_or_zero();
+        let error = shot.aim.dot(exact).clamp(-1.0, 1.0).acos();
+        assert!(
+            error > 0.1,
+            "nohit_rate 100 with 30 m radius at 120 m must deflect the aim, got {error} rad"
+        );
+
+        // `nohit_rate` 0 selects the plain shoot op: no deflection.
+        let mut tank = EnemyAi::for_enemy("e1020", Vec3::ZERO, 0.0, &parts);
+        tank.weapons[0].chip.nohit_rate = 0;
+        tank.weapons[0].chip.nohit_rad = 30.0;
+        tank.weapons[0].chip.no_shoot_max = 0.0;
+        tank.weapons[0].gun.reload_time = 0.0;
+        tank.weapons[0].spec.bullet_dir_max_target_point_radius = 0;
+        tank.weapons[0].spec.bullet_snipe_pos_direction_rate = 0;
+        tank.weapons[0].spec.bullet_dir_zero_error_lock_frame = 0;
+        tank.weapons[0].spec.b_use_snipe_pos_follow_mode = false;
+        tank.weapons[0].spec.weapon_lock_dir = true;
+        tank.weapons[0].spec.shoot_force_bend_side_angle = 0;
+        tank.weapons[0].spec.shoot_force_bend_length_angle = 0;
+        let mut shot = None;
+        for _ in 0..120 {
+            let out = tank.step(
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, -120.0),
+                Vec3::ZERO,
+                true,
+                true,
+                true,
+                &hp,
+                1.0 / 60.0,
+            );
+            if let Some(s) = out.shots.first() {
+                shot = Some(*s);
+                break;
+            }
+        }
+        let shot = shot.expect("tank fires");
+        let origin_base = Vec3::Y * tank.muzzle_height;
+        let exact = (Vec3::new(0.0, PLAYER_AIM_Y, -120.0) - origin_base).normalize_or_zero();
+        assert!(shot.aim.dot(exact).clamp(-1.0, 1.0).acos() < 1e-3);
+    }
+
+    #[test]
+    fn ai_chip_purge_distance_discards_the_weapon() {
+        // `OpBuilder.lua:55-57`: `distTarget < chip.purge_dist` -> `WeaponPurge()`.
+        let Some(parts) = load_enemy_parts() else {
+            return;
+        };
+        let hp = TargetHealth::from_enemy("e1020");
+        let mut tank = EnemyAi::for_enemy("e1020", Vec3::ZERO, 0.0, &parts);
+        tank.weapons[0].chip.purge_dist = 70.0;
+        tank.weapons[0].chip.nohit_rate = 0;
+        tank.weapons[0].chip.no_shoot_max = 0.0;
+        let mut fired = 0;
+        for _ in 0..120 {
+            let out = tank.step(
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, -40.0),
+                Vec3::ZERO,
+                true,
+                true,
+                true,
+                &hp,
+                1.0 / 60.0,
+            );
+            fired += out.shots.len();
+        }
+        assert!(tank.weapons[0].purged, "40 m < purge_dist 70 m");
+        assert_eq!(fired, 0, "purged weapon must not fire");
+    }
+
+    #[test]
+    fn ai_chip_charge_rate_holds_charge_weapons() {
+        // `DefaultMemberAI.lua:160` / `operations.lua:465-470`: `GetChargeRate`
+        // (0x8368e878) is passed to `CreateShootCharge`; 100 = full charge.
+        let Some(parts) = load_enemy_parts() else {
+            return;
+        };
+        let hp = TargetHealth::from_enemy("e1020");
+        let fire_frames = |chip_rate: u8| {
+            let mut tank = EnemyAi::for_enemy("e1020", Vec3::ZERO, 0.0, &parts);
+            tank.weapons[0].gun.fire_mode = FireMode::Charge;
+            tank.weapons[0].gun.charge_time = 60.0;
+            tank.weapons[0].gun.reload_time = 0.0;
+            tank.weapons[0].chip.charge_rate = chip_rate;
+            tank.weapons[0].chip.nohit_rate = 0;
+            tank.weapons[0].chip.no_shoot_max = 0.0;
+            for frame in 0..150 {
+                let out = tank.step(
+                    Vec3::ZERO,
+                    Vec3::new(0.0, 0.0, -120.0),
+                    Vec3::ZERO,
+                    true,
+                    true,
+                    true,
+                    &hp,
+                    1.0 / 60.0,
+                );
+                if !out.shots.is_empty() {
+                    return frame;
+                }
+            }
+            panic!("charge weapon did not fire");
+        };
+        // start_stop is 0.5 s (30 frames); full charge adds 60 frames.
+        let full = fire_frames(100);
+        assert!((80..=100).contains(&full), "full charge fired at {full}");
+        let zero = fire_frames(0);
+        assert!(zero <= 35, "0% charge fired at {zero}");
+    }
+
+    #[test]
+    fn ai_chip_snipe_check_type_requires_side_los() {
+        // `OpBuilder.lua:78-79`: `snipeCheckType == 1` -> `IsSideWeaponLosOk`.
+        let Some(parts) = load_enemy_parts() else {
+            return;
+        };
+        let hp = TargetHealth::from_enemy("e1020");
+        let fire_with = |side_los: bool| {
+            let mut tank = EnemyAi::for_enemy("e1020", Vec3::ZERO, 0.0, &parts);
+            tank.weapons[0].spec.b_use_snipe_pos_follow_mode = true;
+            tank.weapons[0].spec.bullet_snipe_pos_direction_rate = 100;
+            tank.weapons[0].chip.snipe_check_type = 1;
+            tank.weapons[0].chip.nohit_rate = 0;
+            tank.weapons[0].chip.no_shoot_max = 0.0;
+            let mut fired = 0;
+            for _ in 0..90 {
+                let out = tank.step(
+                    Vec3::ZERO,
+                    Vec3::new(0.0, 0.0, -120.0),
+                    Vec3::ZERO,
+                    true,
+                    true,
+                    side_los,
+                    &hp,
+                    1.0 / 60.0,
+                );
+                fired += out.shots.len();
+            }
+            fired
+        };
+        assert_eq!(fire_with(false), 0, "no side LOS -> stance may not aim");
+        assert!(fire_with(true) > 0, "side LOS restores the stance shot");
+    }
+
+    #[test]
+    fn ai_chip_no_shoot_min_max_holds_fire_between_bursts() {
+        // `OpBuilder.lua:6-7` + `DefaultMemberAI.lua:154-158`: `Op_Nothing(min, max)`
+        // with `GetNoShootTimeMin/Max` (0x8368e2c8 / 0x8368e330).
+        let Some(parts) = load_enemy_parts() else {
+            return;
+        };
+        let hp = TargetHealth::from_enemy("e1020");
+        let mut tank = EnemyAi::for_enemy("e1020", Vec3::ZERO, 0.0, &parts);
+        tank.weapons[0].chip.no_shoot_min = 0.5;
+        tank.weapons[0].chip.no_shoot_max = 0.5;
+        tank.weapons[0].chip.nohit_rate = 0;
+        tank.weapons[0].gun.reload_time = 0.0;
+        tank.weapons[0].shoot_wait_secs = 0.0;
+        let mut shot_frames = Vec::new();
+        for frame in 0..150 {
+            let out = tank.step(
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, -120.0),
+                Vec3::ZERO,
+                true,
+                true,
+                true,
+                &hp,
+                1.0 / 60.0,
+            );
+            for _ in out.shots {
+                shot_frames.push(frame);
+            }
+        }
+        assert!(shot_frames.len() >= 2, "expected a repeat shot");
+        let gap = shot_frames[1] - shot_frames[0];
+        assert!(
+            (29..=32).contains(&gap),
+            "0.5 s Op_Nothing gap should be ~30 frames, got {gap}"
+        );
     }
 
     #[test]
@@ -1586,6 +1939,7 @@ mod tests {
                 Vec3::ZERO,
                 true,
                 occluded_los,
+                false,
                 &hp,
                 1.0 / 30.0,
             );
@@ -1612,6 +1966,7 @@ mod tests {
                 Vec3::ZERO,
                 true,
                 clear_los,
+                true,
                 &hp,
                 1.0 / 30.0,
             );
