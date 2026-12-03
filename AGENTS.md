@@ -168,7 +168,8 @@ cargo run --release -p acvd-sheets -- all
 
 ### Autonomous Subsystem Parity Sweep (Flash-Safe)
 
-- **Batch cap:** Run `py tools\param_coverage.py --next <subsystem> --limit 5` and work on **at most 5 `UNWIRED` fields per chat session** to prevent context compaction limits.
+- **Whole-struct batches:** Run `py tools\param_coverage.py --next <subsystem>`; it returns every `UNWIRED` field of one struct (up to 20). Resolve that whole struct in one chat session instead of sampling fields across structs.
+- **Table-level orphan sweep:** `py tools\param_coverage.py --orphans` checks every `*_FILES` table against the four `paramlist.xml` Bin lists, regulation `1.00..1.20`, Lua, and `ACV2.pe` ASCII/UTF-16 path/hash/type strings; `--orphan-apply` bulk-adds the `UNWIRED` fields of a 0-hit table to `sheets/param_ignore.csv` with the table proof. `lang/*` tables stay for review because the localization loader is not one of those lists.
 - **Terminal-Consumer Rule:** Never assume what a parameter, offset, or register float (`f1`) means at a call site — always trace into callees via `acvd-index` + `tools/x360dis` until citing the terminal arithmetic, comparison, or struct-field write.
 - **Close each field cleanly:** Either wire it into `acvd-sim`/`acvd-game` with a deterministic `cargo test` citing the 360 address, OR (if proven dead/debug on 360) add one row to `sheets/param_ignore.csv` with the 360 address proof.
 - **Feed the flywheel:** Append any newly named functions to `sheets/symbols.csv`, run `py tools\sync_symbols.py --apply` (if Ghidra is up), and re-run `py tools\param_coverage.py` to verify the gap count dropped.

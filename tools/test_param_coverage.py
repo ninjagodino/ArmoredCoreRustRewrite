@@ -9,6 +9,7 @@ sys.path.insert(0, str(TOOLS))
 import param_coverage as pc  # noqa: E402
 
 GENERATED = """\
+/// `BULLET_TEST_PARAM_ST` from `param/def/bullettest.def` (PARAMDEF format 101).
 pub struct BulletTestSt {
     pub pad_x: f32,
     pub reserved_y: u8,
@@ -17,9 +18,24 @@ pub struct BulletTestSt {
     pub ignored_q: u16,
     pub dead_v: i32,
 }
+pub struct BulletBatchSt {
+    pub batch_a: f32,
+    pub batch_b: f32,
+    pub batch_c: f32,
+}
 pub static PARAM_BULLETTEST_BIN: &[Row<BulletTestSt>] = &[
     Row { id: 0, name: "a", data: BulletTestSt { pad_x: 0.0, reserved_y: 0, constant_z: 7, used_w: 1.0, ignored_q: 2, dead_v: -3 } },
     Row { id: 1, name: "b", data: BulletTestSt { pad_x: 0.0, reserved_y: 0, constant_z: 7, used_w: 5.5, ignored_q: 4, dead_v: 9 } },
+];
+pub static PARAM_BULLETBATCH_BIN: &[Row<BulletBatchSt>] = &[
+    Row { id: 0, name: "c", data: BulletBatchSt { batch_a: 1.0, batch_b: 2.0, batch_c: 3.0 } },
+    Row { id: 1, name: "d", data: BulletBatchSt { batch_a: 4.0, batch_b: 5.0, batch_c: 6.0 } },
+];
+pub static BULLETTEST_ST_FILES: &[(&str, &[Row<BulletTestSt>])] = &[
+    ("param/bullettest.bin", PARAM_BULLETTEST_BIN),
+];
+pub static BULLETBATCH_ST_FILES: &[(&str, &[Row<BulletBatchSt>])] = &[
+    ("param/bulletbatch.bin", PARAM_BULLETBATCH_BIN),
 ];
 """
 
@@ -53,6 +69,15 @@ class ParamCoverageTest(unittest.TestCase):
         (self.root / "sheets/param_ignore.csv").write_text(
             "struct,field,reason,evidence\nBulletTestSt,ignored_q,debug only,0x82123456\n",
             encoding="utf-8")
+        (self.root / "private/dump").mkdir(parents=True)
+        (self.root / "private/dump/system_paramlist.xml").write_bytes(
+            b"\xff\xfe" + (
+                '<?xml version="1.0"?><ResourceList><Resource>'
+                '<Bin>$(Data)\\Param\\BulletTest.bin</Bin>'
+                '</Resource></ResourceList>'
+            ).encode("utf-16-le"))
+        (self.root / "private/x360/vd").mkdir(parents=True)
+        (self.root / "private/x360/vd/ACV2.pe").write_bytes(b"MZ" + b"\0" * 64)
         self.audit = pc.build_audit(self.root)
 
     def tearDown(self):
@@ -76,11 +101,39 @@ class ParamCoverageTest(unittest.TestCase):
     def test_unwired_range_and_next_limit(self):
         dead = next(f for f in self.audit["fields"] if f["field"] == "dead_v")
         self.assertEqual(dead["range"], "-3..9")
-        text = pc.format_next(self.audit, "weapons/bullets", 1)
-        self.assertIn("BulletTestSt.dead_v", text)
-        self.assertIn("-3..9", text)
+        text = pc.format_next(self.audit, "weapons/bullets", 2)
+        self.assertIn("struct BulletBatchSt", text)
+        self.assertIn("BulletBatchSt.batch_a", text)
+        self.assertIn("1..4", text)
+        self.assertNotIn("BulletTestSt.dead_v", text)
+        self.assertNotIn("batch_c", text)
         self.assertNotIn("used_w", text)
         self.assertLessEqual(len(text.splitlines()), 35)
+
+    def test_next_returns_one_whole_struct(self):
+        text = pc.format_next(self.audit, "weapons/bullets", 20)
+        self.assertIn("BulletBatchSt.batch_a", text)
+        self.assertIn("BulletBatchSt.batch_b", text)
+        self.assertIn("BulletBatchSt.batch_c", text)
+        self.assertNotIn("BulletTestSt.dead_v", text)
+
+    def test_orphan_sweep_marks_only_unlisted_tables(self):
+        result = pc.orphan_report(self.audit, self.root)
+        orphans = {row["struct"]: row for row in result["orphans"]}
+        self.assertIn("BulletBatchSt", orphans)
+        self.assertNotIn("BulletTestSt", orphans)
+        self.assertEqual(orphans["BulletBatchSt"]["unwired"], 3)
+
+    def test_orphan_apply_is_idempotent(self):
+        result = pc.orphan_report(self.audit, self.root)
+        ignore = self.root / "sheets/param_ignore.csv"
+        self.assertEqual(pc.apply_orphans(self.audit, result, ignore, self.root), 3)
+        self.assertEqual(pc.apply_orphans(self.audit, result, ignore, self.root), 0)
+        text = ignore.read_text(encoding="utf-8")
+        self.assertIn("BulletBatchSt,batch_a", text)
+        self.assertIn("table-level orphan", text)
+        self.assertNotIn("BulletBatchSt,pad", text)
+        self.assertNotIn("BulletTestSt,dead_v", text)
 
     def test_summary_is_compact(self):
         text = pc.format_summary(self.audit)

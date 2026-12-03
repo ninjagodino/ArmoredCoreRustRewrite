@@ -17,6 +17,8 @@ replace the older "user at the controls" runs; ask the user only for states no r
 
 ## Open
 
+- **PARAM coverage — localized orphan review**: `AcProfileInfo` (`lang/jp/param/acprofileinfo.bin`), `AcTextInfo` (`lang/jp/param/actextinfo.bin`), and `MissionInfo` (`lang/jp/param/missioninfo.bin` + `trial_missioninfo.bin`) are the only 0-hit tables left in the automated sweep (29 `UNWIRED` fields). They are `lang/*` tables, so prove the localization loader path on the 360 (or the exact reason they are dead) before adding ignore rows; the four paramlist XMLs, regulation binders, Lua, and fixed `ACV2.pe` strings do not enumerate the `lang/$(Lang)/param` loader.
+
 Rough priority order; reorder freely.
 
 - **Multiplayer netcode follow-ups (drop-in presentation, match orchestration)**: Phases 0-4 of `.kilo/plans/1795715079540-multiplayer-netcode-architecture.md` are done (see Done "Multiplayer netcode Phase 4 â€” headless 64-bot soak and budgets"); the dedicated server now has a deterministic 64-bot driver, JSON soak metrics, and passing cluster/all-near/churn budgets. Remaining is optional presentation/match-flow work: consume `net::combat::RespawnDropIn` for the helicopter drop-in spline, and matchmaking/orchestration outside the plan. Phase 4 gates: `acvd-server/src/bots.rs` + `tests/soak.rs`, `cargo test -p acvd-server --release -- --ignored soak --test-threads=1` 3/3, all workspace tests green, `tools/check-headless.ps1` PASS, `acvd-index audit` 1798 cited / 0 mismatches / 0 PS3.
