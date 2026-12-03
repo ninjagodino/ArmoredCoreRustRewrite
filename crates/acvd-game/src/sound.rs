@@ -305,6 +305,17 @@ fn mix_gain(curves: &[Vec<(f32, f32)>], x: f32) -> f32 {
 #[derive(Resource, Default)]
 pub struct PreloadCues(pub Vec<String>);
 
+/// Formats a `SfxSeSetParam` sound id with the prefix its `sound_category` selects.
+///
+/// `Sound_formatCue` (`0x82b47758`) indexes the prefix table at `0x8371c688`: category 4 is
+/// `w%08d` and category 6 is `d%08d` (`param/sfxsesetparam.bin` rows 501/502 vs 510+).
+pub fn sfx_se_cue(category: u8, sound_id: u32) -> String {
+    match category {
+        6 => format!("d{sound_id:08}"),
+        _ => format!("w{sound_id:08}"),
+    }
+}
+
 /// Projects and the banks a cue has already pulled in.
 #[derive(Resource)]
 pub struct Cues {

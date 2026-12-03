@@ -25,6 +25,7 @@ use acvd_data::generated::ac_unit::{AcAssemblyDesignSt, AC_ASSEMBLY_DESIGN_ST_FI
 use acvd_data::generated::assembly::AC_ASSEMBLY_DESIGN_ST_SLOTS;
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::enemy::{
+    EnemyAnimeIntpolationDataSt, EnemyGraphicsSt, PARAM_ENEMYANIMEINTERPOLATIONDATA_BIN,
     ENEMY_ENEMYBASICPARAM_BIN, ENEMY_ENEMYCOMMON_BIN, ENEMY_ENEMYGRAPHICSPARAM_BIN,
 };
 use acvd_data::generated::sfx::PARAM_SFXSESETPARAM_BIN;
@@ -118,6 +119,9 @@ pub struct TargetHealth {
     pub stagger_timer: f32,
     /// Local-space vertical hit spheres (`EnemyGraphicsSt` or AC `0x82863b60`).
     pub spheres: Vec<damage::HitSphere>,
+    /// Enemy crossfade lengths from `EnemyGraphicsSt.anim_interpolate_info_id`
+    /// (`0x829414c8` -> `0x8293fb20`).
+    pub anim_interp: EnemyAnimInterp,
     /// True once AP has reached 0.
     pub destroyed: bool,
     /// Set on the lethal hit; consumed by `targets::tick` to play explosion + swap `_b.flv`.
@@ -189,7 +193,12 @@ impl TargetHealth {
         // (tanks/helis, AP < 2500), row 502 (大爆発, FFX 4041, w00009601) for heavier MTs.
         let sfx_set_id = if basic.ap >= 2500.0 { 502 } else { 501 };
         let (destroy_sfx, destroy_se) = find(PARAM_SFXSESETPARAM_BIN, sfx_set_id)
-            .map(|r| (i32::from(r.data.sfx_id), format!("w{:08}", r.data.sound_id)))
+            .map(|r| {
+                (
+                    i32::from(r.data.sfx_id),
+                    sound::sfx_se_cue(r.data.sound_category, u32::from(r.data.sound_id)),
+                )
+            })
             .unwrap_or_else(|| (4019, "w00009600".to_string()));
 
         Self {
@@ -200,6 +209,7 @@ impl TargetHealth {
             stagger_penalty_time: basic.stagger_penalty_time,
             stagger_timer: 0.0,
             spheres: damage::enemy_hit_spheres(gfx),
+            anim_interp: EnemyAnimInterp::from_graphics(gfx),
             destroyed: false,
             just_destroyed: false,
             broken_asset: Some(enemy_broken_asset(model)),
@@ -239,6 +249,7 @@ impl TargetHealth {
             stagger_penalty_time: 2.0,
             stagger_timer: 0.0,
             spheres: damage::ac_hit_spheres(),
+            anim_interp: EnemyAnimInterp::default(),
             destroyed: false,
             just_destroyed: false,
             broken_asset: None,
@@ -542,6 +553,57 @@ impl EnemyAnimBank {
     }
 }
 
+/// Enemy clip crossfade lengths in seconds, from the `EnemyAnimeIntpolationDataSt` row named by
+/// `EnemyGraphicsSt +0x18` `anim_interpolate_info_id` (ParamFile `0x2d`, `0x829414c8`). The row's
+/// `u16` frames become floats in `0x8293fb20`; the engine advances 60 frames per second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnemyAnimInterp {
+    pub to_walk: f32,
+    pub to_stop: f32,
+    pub to_turn: f32,
+    pub to_dash: f32,
+    pub fly: f32,
+    pub damage: f32,
+}
+
+impl Default for EnemyAnimInterp {
+    fn default() -> Self {
+        Self {
+            to_walk: 0.2,
+            to_stop: 0.2,
+            to_turn: 0.15,
+            to_dash: 0.15,
+            fly: 0.2,
+            damage: 0.1,
+        }
+    }
+}
+
+impl EnemyAnimInterp {
+    /// Converts one row's frames to seconds (`/ 60`) for the states this controller plays.
+    pub fn from_row(row: &EnemyAnimeIntpolationDataSt) -> Self {
+        let secs = |frames: u16| f32::from(frames) / pose::FRAME_RATE;
+        Self {
+            to_walk: secs(row.intp_to_walk),
+            to_stop: secs(row.intp_to_stop),
+            to_turn: secs(row.intp_to_turn),
+            to_dash: secs(row.intp_to_dash),
+            fly: secs(row.intp_fly),
+            damage: secs(row.intp_damage),
+        }
+    }
+
+    /// Looks up the `anim_interpolate_info_id` row of an enemy's graphics record.
+    pub fn from_graphics(gfx: &EnemyGraphicsSt) -> Self {
+        find(
+            PARAM_ENEMYANIMEINTERPOLATIONDATA_BIN,
+            u32::from(gfx.anim_interpolate_info_id),
+        )
+        .map(|r| Self::from_row(&r.data))
+        .unwrap_or_default()
+    }
+}
+
 /// Per-entity skeletal animation controller for non-AC enemies (`e1020`, `e2030`, `e0010`,
 /// `e0110`, `e0210`).
 #[derive(Component, Debug)]
@@ -559,6 +621,7 @@ pub struct EnemyAnim {
     pub turret_pitch: f32,
     pub fire_anim_timer: f32,
     pub prev_yaw: f32,
+    pub interp: EnemyAnimInterp,
 }
 
 impl EnemyAnim {
@@ -579,6 +642,7 @@ impl EnemyAnim {
             turret_pitch: 0.0,
             fire_anim_timer: 0.0,
             prev_yaw: init_yaw,
+            interp: EnemyAnimInterp::default(),
         }
     }
 
@@ -618,7 +682,7 @@ impl EnemyAnim {
 
         if staggered {
             if let Some(id) = self.bank.pick_clip(&[48, 49, 0]) {
-                self.play(id, false, 1.0, 0.1);
+                self.play(id, false, 1.0, self.interp.damage);
                 return;
             }
         }
@@ -651,7 +715,7 @@ impl EnemyAnim {
                     &[10, 21, 2, 0]
                 };
                 if let Some(id) = self.bank.pick_clip(candidates) {
-                    self.play(id, true, 1.0, 0.2);
+                    self.play(id, true, 1.0, self.interp.fly);
                 }
             }
             ai::Archetype::Tank => {
@@ -666,7 +730,12 @@ impl EnemyAnim {
                     &[0]
                 };
                 if let Some(id) = self.bank.pick_clip(candidates) {
-                    self.play(id, true, 1.0, 0.15);
+                    let fade = if speed > 1.5 {
+                        self.interp.to_walk
+                    } else {
+                        self.interp.to_stop
+                    };
+                    self.play(id, true, 1.0, fade);
                 }
             }
             ai::Archetype::AtkMt | ai::Archetype::SnpMt | ai::Archetype::DefMt => {
@@ -678,7 +747,7 @@ impl EnemyAnim {
                 }
                 if archetype == ai::Archetype::SnpMt && sub_state == 0 && speed < 1.5 {
                     if let Some(id) = self.bank.pick_clip(&[75, 76, 0]) {
-                        self.play(id, true, 1.0, 0.2);
+                        self.play(id, true, 1.0, self.interp.to_stop);
                         return;
                     }
                 }
@@ -709,7 +778,12 @@ impl EnemyAnim {
                     };
                     if let Some(id) = self.bank.pick_clip(candidates) {
                         let rate = (speed / walk_speed.max(6.0)).clamp(0.75, 1.45);
-                        self.play(id, true, rate, 0.15);
+                        let fade = if dashing {
+                            self.interp.to_dash
+                        } else {
+                            self.interp.to_walk
+                        };
+                        self.play(id, true, rate, fade);
                     }
                 } else if yaw_rate.abs() > 0.2 {
                     let candidates: &[u16] = if yaw_rate > 0.0 {
@@ -718,10 +792,10 @@ impl EnemyAnim {
                         &[34, 33, 0]
                     };
                     if let Some(id) = self.bank.pick_clip(candidates) {
-                        self.play(id, true, 1.0, 0.15);
+                        self.play(id, true, 1.0, self.interp.to_turn);
                     }
                 } else if let Some(id) = self.bank.pick_clip(&[0]) {
-                    self.play(id, true, 1.0, 0.18);
+                    self.play(id, true, 1.0, self.interp.to_stop);
                 }
             }
             _ => {}
@@ -1039,6 +1113,7 @@ pub fn spawn(
             continue;
         };
         let health = TargetHealth::from_enemy(&part.model);
+        let anim_interp = health.anim_interp;
         let init_yaw = ai::yaw_from_quat(xf.rotation);
         let enemy_ai = ai::EnemyAi::for_enemy(&part.model, xf.translation, init_yaw, enemy_parts);
         let root = commands
@@ -1095,6 +1170,7 @@ pub fn spawn(
         }
 
         let mut anim = EnemyAnim::new(cached.bank.clone(), joint_entities, init_yaw);
+        anim.interp = anim_interp;
         if showcase {
             anim.play(crate::engine_trail::BOMBER_CLIP, true, 1.0, 0.0);
         }
@@ -1485,6 +1561,52 @@ mod tests {
         assert_eq!(TestMode::parse("7"), TestMode::Layer("actest8".into()));
         assert_eq!(TestMode::parse("eirik"), TestMode::Layer("actest8".into()));
         assert_eq!(TestMode::parse("all"), TestMode::All);
+    }
+
+    #[test]
+    fn enemy_anim_interpolation_rows_come_from_graphics_param() {
+        // `enemygraphicsparam.bin +0x18` `AnimInterpolateInfoID` (0x829414c8) selects the
+        // `enemyanimeinterpolationdata.bin` row; 0x8293fb20 converts its u16 frames to floats.
+        let row0 = find(PARAM_ENEMYANIMEINTERPOLATIONDATA_BIN, 0)
+            .expect("enemyanimeinterpolationdata row 0");
+        let interp = EnemyAnimInterp::from_row(&row0.data);
+        assert!((interp.to_walk - 90.0 / 60.0).abs() < 1e-6);
+        assert!((interp.to_stop - 120.0 / 60.0).abs() < 1e-6);
+        assert!((interp.to_turn - 120.0 / 60.0).abs() < 1e-6);
+        assert!((interp.to_dash - 120.0 / 60.0).abs() < 1e-6);
+        assert!((interp.fly - 120.0 / 60.0).abs() < 1e-6);
+        assert!((interp.damage - 180.0 / 60.0).abs() < 1e-6);
+
+        let atk = TargetHealth::from_enemy("e0010").anim_interp;
+        assert_eq!(atk, interp, "ATK-MT uses AnimInterpolateInfoID 0");
+
+        let snp = TargetHealth::from_enemy("e0110").anim_interp;
+        assert!((snp.to_walk - 500.0 / 60.0).abs() < 1e-6);
+        assert!((snp.to_stop - 650.0 / 60.0).abs() < 1e-6);
+        assert!((snp.damage - 600.0 / 60.0).abs() < 1e-6);
+
+        let ac = find_design(5011).expect("design 5011");
+        assert_eq!(
+            TargetHealth::from_ac(ac).anim_interp,
+            EnemyAnimInterp::default()
+        );
+    }
+
+    #[test]
+    fn sfx_se_set_sound_category_selects_the_cue_prefix() {
+        // `Sound_formatCue` 0x82b47758 / table 0x8371c688: 4 -> w%08d, 6 -> d%08d.
+        let small = find(PARAM_SFXSESETPARAM_BIN, 501).expect("sfxseset row 501");
+        assert_eq!(small.data.sound_category, 4);
+        assert_eq!(
+            sound::sfx_se_cue(small.data.sound_category, u32::from(small.data.sound_id)),
+            "w00009600"
+        );
+        let gas = find(PARAM_SFXSESETPARAM_BIN, 510).expect("sfxseset row 510");
+        assert_eq!(gas.data.sound_category, 6);
+        assert_eq!(
+            sound::sfx_se_cue(gas.data.sound_category, u32::from(gas.data.sound_id)),
+            "d00000026"
+        );
     }
 
     #[test]

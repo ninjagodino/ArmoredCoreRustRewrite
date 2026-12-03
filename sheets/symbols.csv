@@ -262,3 +262,22 @@ addr,name,summary,evidence
 0x825b2318,MatchPlayerList_build,Builds the online match player-list rows and formats the +0x54 squad number.,x360dis 0x825b2318: lbz 0x54(r29) at 0x825b2434 -> 0x824bdba0; callers 0x8260d9f0 / 0x828e41c0
 0x824bdba0,SquadNumber_format,Formats the squad-number byte for the player-list text.,x360dis 0x824bdba0: called from 0x825b2438 with lbz 0x54(player)
 0x82b88a78,MotionObject_build,Builds a scene motion object from a parameter block; used by BreakMotion_start for the break record.,"x360dis 0x82b88a78: reads block +0x10/+0x14/+0x18/+0x30/+0x34/+0x3c/+0x40, calls 0x82b89070/0x82352b78/0x82b5a2a8/0x830e8e90/0x83192f08; caller 0x82c333a8 (break motion)"
+0x824a8890,Fmv_playerSurface,Returns the FMV player surface bound as the movie render target.,"docs/archive.md ""o0006 signboardGrow movie texture is a runtime render target"""
+0x8293fb20,EnemyAnim_rowToInterp,Converts an EnemyAnimeIntpolationDataSt row's ten u16 frame fields to f32 at controller +0x18..+0x3c.,param_coverage sfx/tae batch; 0x8293fb20 lhz 0..0x12(r11) -> stfs 0x18..0x3c(r28); called from 0x829417d0
+0x829414c8,EnemyAnim_getInterpRow,Looks up the EnemyAnimeIntpolationDataSt row named by EnemyGraphicsSt +0x18 AnimInterpolateInfoID (ParamFile id 0x2d).,"0x829414c8 li r4,0x2d -> 0x82330c50 -> row map 0x829ed6d0; row id from 0x8294f588 lhz 0x18(r11)"
+0x8294f588,EnemyAnim_getAnimInterpolateInfoId,Returns the enemy graphics record's AnimInterpolateInfoID (+0x18).,0x8294f588 lwz 0x10(r11) -> lhz 0x18; vtable slot used by 0x829414c8
+0x8238b110,EventMessageSt_textId,Returns EventMessageSt text_id (+0x4 u32).,0x8238b110 lwz 4(r11)
+0x8238b120,EventMessageSt_displayInterval,Returns EventMessageSt display_interval (+0x10 f32).,0x8238b120 lfs 0x10(r11)
+0x8238b130,EventMessageSt_limitCount,Returns EventMessageSt limit_count (+0xa i16).,0x8238b130 lhz 0xa(r11); extsh
+0x8238b198,EventMessageSt_startDelayTime,Returns EventMessageSt start_delay_time (+0x18 f32).,0x8238b198 lfs 0x18(r11)
+0x8238b1a8,EventMessageSt_timeoutForWaiting,Returns EventMessageSt timeout_for_waiting (+0x14 f32).,0x8238b1a8 lfs 0x14(r11)
+0x8238b200,EventMessageSt_messageTrailingTime,Returns EventMessageSt message_trailing_time (+0x1c f32).,0x8238b200 lfs 0x1c(r11)
+0x8238b240,EventMessageSt_observingId,"Returns observing_message_idN (+0x20+4*N, N=0..7).",0x8238b240 lwz 0(r10); lwzx (8+idx)*4
+0x8238bfb8,EventMessage_buildEntry,Builds a 0x68-byte runtime message entry from message_id/text_id (row +0/+4).,0x8238bfb8 copies 0(r4)/4(r4); called by 0x8238c298
+0x8238c018,EventMessage_dispatch,Checks limit_count/display_interval and fires the queued event message.,0x8238c018 calls 0x8238b140/0x8238b120/0x8238b1a8
+0x8238c298,EventMessage_buildRuntimeEntries,Builds runtime event-message entries (0x68 B) from the mission message table.,0x8238c298 vtable count/get -> 0x8238bfb8; class string EventMessageManager 0x8200f50c
+0x8238c3c0,EventMessageManager_update,Mission event-message manager update/load wrapper.,0x8238c3c0 calls 0x8238c298 + 0x8238bd28; EventMessageManager.cpp string 0x8200f50c
+0x828ab218,MapDraw_blinkTimersFromParam,Converts map draw light timing floats (+4/+8/+0xc) to u16 timers.,0x828ab218 lfs 4/8/0xc(r30) -> 0x823782d8 -> sth 0(r31); called by 0x82a5bff0
+0x82a5bff0,MapDraw_blinkSetup,Builds the blinking-light runtime record from the draw param.,0x82a5bff0 calls 0x828ab218 twice; called by 0x82a5bb08
+0x824a8bc0,AppMenuMoviePlayer_ctor,Front-end movie player constructor (param/movieplayinfo.bin family).,MoviePlayInfo param_coverage proof; 0x824a8bc0 MoviePlayer.cpp string 0x82028040
+0x836b1dc8,Scr_CreateMoviePlayer,Script binding that creates the front-end movie player.,0x836b1dc8 string Scr_CreateMoviePlayer

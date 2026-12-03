@@ -32,6 +32,7 @@
 use std::collections::HashMap;
 
 use acvd_data::generated::ac_unit::AcAssemblyDesignSt;
+use acvd_data::generated::tuning::STATIC_DRAW_PARAM;
 use acvd_formats::vfs::Disc;
 use acvd_render::app::ShotMark;
 use acvd_render::menu::{self, Layout, MenuGauge, MenuObject, MenuRoot, MenuSprite, MenuText};
@@ -111,20 +112,20 @@ impl ApEffectState {
         } else {
             0.0
         };
-        let threshold = tuning(301);
+        let threshold = STATIC_DRAW_PARAM.ap_double_gauge_threshold;
         if diff_frac < threshold {
             self.blink_timer = 0.0;
             self.effect_alpha = 0.0;
         } else {
             self.blink_timer += dt;
-            let blink_hz = tuning(300);
+            let blink_hz = STATIC_DRAW_PARAM.ap_damage_blink_hz;
             // `0x829d0cdc..0x829d0cf4`: `((sin(timer * blink_hz * PI) + 1.0) * 127.5) / 255.0`.
             self.effect_alpha =
                 ((self.blink_timer * blink_hz * std::f32::consts::PI).sin() + 1.0) * 0.5;
         }
 
         // `0x829d0d28..0x829d0d64` -> `0x829d00c8`: ease damaged AP digit tint over `gauge_color_time`.
-        let color_time = tuning(298);
+        let color_time = STATIC_DRAW_PARAM.gauge_color_time;
         let step = if color_time > 0.0 {
             dt / color_time
         } else {
@@ -641,14 +642,22 @@ fn tuning(index: usize) -> f32 {
 
 /// `gauge_low_r..a` (StaticDrawParam +0x444).
 fn low_color() -> Color {
-    let [r, g, b, a] = [305, 306, 307, 308].map(|i| tuning(i) as u8);
-    Color::srgba_u8(r, g, b, a)
+    Color::srgba_u8(
+        STATIC_DRAW_PARAM.gauge_low_r,
+        STATIC_DRAW_PARAM.gauge_low_g,
+        STATIC_DRAW_PARAM.gauge_low_b,
+        STATIC_DRAW_PARAM.gauge_low_a,
+    )
 }
 
 /// `ap_damage_r..a` (StaticDrawParam +0x484, `0x829d0290` at `0x829d03e8..0x829d0424`).
 fn ap_damage_color() -> Color {
-    let [r, g, b, a] = [325, 326, 327, 328].map(|i| tuning(i) as u8);
-    Color::srgba_u8(r, g, b, a)
+    Color::srgba_u8(
+        STATIC_DRAW_PARAM.ap_damage_r,
+        STATIC_DRAW_PARAM.ap_damage_g,
+        STATIC_DRAW_PARAM.ap_damage_b,
+        STATIC_DRAW_PARAM.ap_damage_a,
+    )
 }
 
 pub fn layout(
@@ -1116,18 +1125,18 @@ fn reading(
     match which {
         Readout::Ap => status.map(|s| {
             let f = fraction(s.ap as f32, s.ap_max as f32);
-            (s.ap.min(999_999), f, s.ap_max > 0 && f < tuning(322))
+            (s.ap.min(999_999), f, s.ap_max > 0 && f < STATIC_DRAW_PARAM.ap_red_zone)
         }),
         Readout::Energy => status.map(|s| {
             let f = s.energy_fraction();
-            ((f * 10000.0) as u32, f, s.en_max > 0.0 && f < tuning(323))
+            ((f * 10000.0) as u32, f, s.en_max > 0.0 && f < STATIC_DRAW_PARAM.en_red_zone)
         }),
         Readout::LeftArm | Readout::RightArm => gun(arms, which).map(|g| {
             if g.kind == Kind::Blade && g.magazine == 0 {
                 (0, 1.0, false)
             } else {
                 let f = fraction(g.remaining as f32, g.magazine as f32);
-                (g.remaining as u32, f, g.magazine > 0 && f < tuning(324))
+                (g.remaining as u32, f, g.magazine > 0 && f < STATIC_DRAW_PARAM.ammo_red_zone)
             }
         }),
         Readout::Shoulder => arms
@@ -1135,7 +1144,7 @@ fn reading(
             .filter(|g| g.kind != Kind::Skip)
             .map(|g| {
                 let f = fraction(g.remaining as f32, g.magazine as f32);
-                (g.remaining as u32, f, g.magazine > 0 && f < tuning(324))
+                (g.remaining as u32, f, g.magazine > 0 && f < STATIC_DRAW_PARAM.ammo_red_zone)
             }),
     }
 }
@@ -1170,13 +1179,13 @@ pub fn tick(
 ) {
     let Some(mut hud) = hud else { return };
     let dt = time.delta_secs();
-    let show_time = tuning(299);
+    let show_time = STATIC_DRAW_PARAM.gauge_show_time;
     hud.show = if show_time > 0.0 {
         (hud.show + dt / show_time).min(1.0)
     } else {
         1.0
     };
-    let color_time = tuning(298);
+    let color_time = STATIC_DRAW_PARAM.gauge_color_time;
     let (status, arms) = (status.single().ok(), arms.single().ok());
     if let Some(s) = status {
         hud.ap_effect.step(s.ap as f32, s.ap_max as f32, dt);
@@ -2634,8 +2643,8 @@ pub fn track_lock_sight(
     let center = hud.size * 0.5;
     let roll = pilot.camera_roll() * sway;
     let ring_rot = sight_ring_rotation(yaw, pitch);
-    let normal_dist = tuning(51).max(1.0);
-    let ow_dist = tuning(53).max(1.0);
+    let normal_dist = STATIC_DRAW_PARAM.locksight_draw_offset_m.max(1.0);
+    let ow_dist = STATIC_DRAW_PARAM.ow_locksight_draw_offset_m.max(1.0);
     let normal_vp = cam
         .world_to_viewport(&cam_gt, sight_world_pos(origin, aim_dir, normal_dist))
         .ok()
