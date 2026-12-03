@@ -24,7 +24,7 @@ use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 
-use acvd_data::generated::ac_unit::{AcAssemblyDesignSt, PARAM_ACMOTION_BIN};
+use acvd_data::generated::ac_unit::{AcAssemblyDesignSt, PARAM_ACMOTION_BIN, PARAM_COLORINGSET_BIN};
 use acvd_data::generated::assembly::AC_PARTS;
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::menu::{AcsisDisplaySt, PARAM_ACSISDISPLAY_BIN};
@@ -1121,8 +1121,17 @@ pub fn garage_env_path(disc: &Disc, model_id: u16) -> String {
     }
 }
 
-/// Enumerates all `param/accolor/colorXXXX.bin` preset IDs on the disc.
-pub fn discover_color_presets(disc: &Disc) -> Vec<u16> {
+/// One Paint > Presets row: a whole-design `param/accolor/colorXXXX.bin` preset, or a six-colour
+/// `param/coloringset.bin` `COLORING_SET_ST` preset (`GetColorSet` 0x8248d9c8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorPreset {
+    Ac(u16),
+    Set(u32),
+}
+
+/// Enumerates all `param/accolor/colorXXXX.bin` preset IDs on the disc, followed by the 48
+/// `param/coloringset.bin` colour sets (ids 101..316; rows in disc order).
+pub fn discover_color_presets(disc: &Disc) -> Vec<ColorPreset> {
     let mut ids = BTreeSet::new();
     for path in disc.list("param/accolor") {
         let low = path.to_ascii_lowercase();
@@ -1136,7 +1145,9 @@ pub fn discover_color_presets(disc: &Disc) -> Vec<u16> {
             }
         }
     }
-    ids.into_iter().collect()
+    let mut presets: Vec<ColorPreset> = ids.into_iter().map(ColorPreset::Ac).collect();
+    presets.extend(PARAM_COLORINGSET_BIN.iter().map(|row| ColorPreset::Set(row.id)));
+    presets
 }
 
 /// Live computed AC specifications (`AcCtrlParamCalc.lua` + `param/acvparts.bin`).
@@ -1455,8 +1466,9 @@ pub struct GarageState {
     pub workshop_idx: usize,
     /// Model ID currently spawned in `GarageWorld` (`None` when not spawned).
     pub spawned_workshop: Option<u16>,
-    /// Available `param/accolor/colorXXXX.bin` IDs.
-    pub color_presets: Vec<u16>,
+    /// Available Paint > Presets rows: `param/accolor/colorXXXX.bin` designs and
+    /// `param/coloringset.bin` colour sets.
+    pub color_presets: Vec<ColorPreset>,
     pub options_tab: OptionsTab,
     pub paint_tab: PaintTab,
     pub paint_channel: usize,
@@ -4804,12 +4816,8 @@ fn apply_cursor_preview(state: &mut GarageState, garage: &mut crate::Garage) {
             }
         }
         GarageScreen::Paint if state.paint_tab == PaintTab::Presets => {
-            if let Some(&color_id) = state.color_presets.get(state.cursor) {
-                if let Some(col) = paint::load_accolor(&garage.disc, color_id) {
-                    garage.active_design.coloring_id = color_id;
-                    garage.custom_color = Some(col);
-                    garage.dirty = true;
-                }
+            if let Some(&preset) = state.color_presets.get(state.cursor) {
+                apply_color_preset(garage, preset);
             }
         }
         GarageScreen::Design => {
@@ -4992,7 +5000,7 @@ fn trigger_confirm(
                     state.cursor = state
                         .color_presets
                         .iter()
-                        .position(|&id| id == garage.active_design.coloring_id)
+                        .position(|p| *p == ColorPreset::Ac(garage.active_design.coloring_id))
                         .unwrap_or(0);
                     clamp_scroll(&mut state.scroll, state.cursor, state.color_presets.len());
                 }
@@ -5095,17 +5103,13 @@ fn trigger_confirm(
         GarageScreen::Paint => {
             match state.paint_tab {
                 PaintTab::Presets => {
-                    if let Some(&color_id) = state.color_presets.get(state.cursor) {
-                        garage.active_design.coloring_id = color_id;
-                        garage.custom_color = paint::load_accolor(&garage.disc, color_id);
-                        garage.dirty = true;
-                        state.saved_design = Some(garage.active_design);
-                        state.saved_color = Some(garage.custom_color);
-                        sound::cue(commands, cues, audio_assets, CUE_EQUIP);
-                        state.set_banner(
-                            format!("APPLIED COLOR PRESET {:04}", color_id),
-                            Color::srgb(0.45, 0.92, 0.62),
-                        );
+                    if let Some(&preset) = state.color_presets.get(state.cursor) {
+                        if let Some(banner) = apply_color_preset(garage, preset) {
+                            state.saved_design = Some(garage.active_design);
+                            state.saved_color = Some(garage.custom_color);
+                            sound::cue(commands, cues, audio_assets, CUE_EQUIP);
+                            state.set_banner(banner, Color::srgb(0.45, 0.92, 0.62));
+                        }
                     }
                 }
                 PaintTab::Custom => {
@@ -5317,6 +5321,28 @@ fn ensure_custom_color(garage: &mut crate::Garage) -> &mut AcColor {
         garage.custom_color = Some(loaded);
     }
     garage.custom_color.as_mut().unwrap()
+}
+
+/// Apply one Paint > Presets row. `ColorPreset::Ac` loads a whole-design
+/// `param/accolor/colorXXXX.bin`; `ColorPreset::Set` applies a `param/coloringset.bin` six-colour
+/// set to every part group (360 `SetColorSet` 0x8248da48) without changing `coloring_id`.
+fn apply_color_preset(garage: &mut crate::Garage, preset: ColorPreset) -> Option<String> {
+    match preset {
+        ColorPreset::Ac(id) => {
+            let col = paint::load_accolor(&garage.disc, id)?;
+            garage.active_design.coloring_id = id;
+            garage.custom_color = Some(col);
+            garage.dirty = true;
+            Some(format!("APPLIED COLOR PRESET {id:04}"))
+        }
+        ColorPreset::Set(id) => {
+            let row = find(PARAM_COLORINGSET_BIN, id)?;
+            let col = ensure_custom_color(garage);
+            paint::apply_color_set(col, &row.data);
+            garage.dirty = true;
+            Some(format!("APPLIED COLOR SET {id}"))
+        }
+    }
 }
 
 pub fn default_accolor() -> AcColor {
@@ -8608,9 +8634,22 @@ fn spawn_paint_presets_tab(
     let start = state.scroll;
     let end = (start + LIST_WINDOW).min(state.color_presets.len());
     for idx in start..end {
-        let cid = state.color_presets[idx];
+        let preset = state.color_presets[idx];
         let sel = state.cursor == idx;
-        let preview = paint::load_accolor(&garage.disc, cid);
+        let (label, preview) = match preset {
+            ColorPreset::Ac(id) => (
+                format!("COLOR PRESET {id:04}"),
+                paint::load_accolor(&garage.disc, id)
+                    .map(|col| [CH_BASE, CH_AID, CH_OPTIONAL, CH_KOJIMA].map(|ch| col.groups[0][ch])),
+            ),
+            ColorPreset::Set(id) => {
+                let colors = find(PARAM_COLORINGSET_BIN, id).map(|row| {
+                    let c = paint::color_set_colors(&row.data);
+                    [c[CH_BASE], c[CH_AID], c[CH_OPTIONAL], c[CH_KOJIMA]]
+                });
+                (format!("COLOR SET {id}"), colors)
+            }
+        };
         let (top_c, bot_c, border_c, fg_c) = if sel {
             (
                 palette::ACCENT_AMBER_FILL_TOP,
@@ -8682,12 +8721,12 @@ fn spawn_paint_presets_tab(
             commands,
             left,
             FontRole::Body,
-            &format!("COLOR PRESET {cid:04}"),
+            &label,
             scale * 0.84,
             fg_c,
         );
 
-        if let Some(col) = preview {
+        if let Some(swatches) = preview {
             let dots = commands
                 .spawn((
                     Node {
@@ -8699,8 +8738,7 @@ fn spawn_paint_presets_tab(
                     ChildOf(row),
                 ))
                 .id();
-            for ch in [CH_BASE, CH_AID, CH_OPTIONAL, CH_KOJIMA] {
-                let c = col.groups[0][ch];
+            for c in swatches {
                 commands.spawn((
                     Node {
                         width: px((14.0 * scale).round()),

@@ -67,6 +67,14 @@ pub fn read(data: &[u8]) -> Result<AcColor> {
     Ok(AcColor { groups, camo, eye })
 }
 
+/// Repack a `param/coloringset.bin` row's six RGB triplets
+/// (`[base, aid, aid2, optional, joint, kojima]`, 18 bytes) into the six RGBA colors used by the
+/// paint scene. 360 `0x8248c928` (`GetColorSet`) reads the row at `+0..+0x11` and writes each
+/// color as `[R, G, B, 0xFF]`; `+0x12..0x13` (`dmy`) is never read.
+pub fn color_set_rgba(rgb: [[u8; 3]; GROUP_COLORS]) -> [[u8; 4]; GROUP_COLORS] {
+    rgb.map(|c| [c[0], c[1], c[2], 0xFF])
+}
+
 /// Convert one `[R, G, B, A]` byte color to `[f32; 4]`, remapping RGB into `[color_min, color_max]`
 /// (360 `0x82460ef8`, reading `staticdrawparam.bin` fields 147 `color_min` at `+0x228` and 148
 /// `color_max` at `+0x22c`).
@@ -178,5 +186,26 @@ mod tests {
             }
         }
         assert!(count >= 200, "expected >= 200 accolor files, found {count}");
+    }
+
+    #[test]
+    fn color_set_row_packs_six_rgb_with_full_alpha() {
+        // 360 0x8248c928 reads +0..+0x11 of a COLORING_SET_ST row and stores each triplet as
+        // [R, G, B, 0xFF]; +0x12..0x13 (dmy) is not read.
+        let row = [
+            [122, 114, 93],
+            [33, 32, 30],
+            [80, 78, 64],
+            [80, 78, 64],
+            [80, 78, 64],
+            [145, 138, 125],
+        ];
+        let out = color_set_rgba(row);
+        assert_eq!(out[CH_BASE], [122, 114, 93, 255]);
+        assert_eq!(out[CH_AID], [33, 32, 30, 255]);
+        assert_eq!(out[CH_AID2], [80, 78, 64, 255]);
+        assert_eq!(out[CH_OPTIONAL], [80, 78, 64, 255]);
+        assert_eq!(out[CH_JOINT], [80, 78, 64, 255]);
+        assert_eq!(out[CH_KOJIMA], [145, 138, 125, 255]);
     }
 }

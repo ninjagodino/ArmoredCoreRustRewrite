@@ -21,6 +21,7 @@
 //! (`0x82bd950c`) and `0x82bd7bd8` (`0x82bd7ae8`, `0x82c89c78`) upload `c138` =
 //! `(kojima.rgb / 255.0 * 20.0, 1.0)` for `Flver_ACColorColDifEmi.fpo`.
 
+use acvd_data::generated::ac_unit::ColoringSetSt;
 use acvd_data::generated::tuning::STATIC_DRAW_PARAM;
 use acvd_formats::accolor::{self, AcColor, GLOW_INTENSITY, OVERLAY_CHANNELS, RIM_INTENSITY};
 use acvd_formats::vfs::Disc;
@@ -445,6 +446,31 @@ pub fn load_accolor(disc: &Disc, coloring_id: u16) -> Option<AcColor> {
     }
 }
 
+/// Six RGBA colors of one `param/coloringset.bin` preset row, for the paint preset swatches
+/// (360 `GetColorSetCategory` `0x8248d958` reads channel `0, 1, 3, 5` for swatches `0..3`).
+pub fn color_set_colors(set: &ColoringSetSt) -> [[u8; 4]; accolor::GROUP_COLORS] {
+    accolor::color_set_rgba([
+        [set.base_r, set.base_g, set.base_b],
+        [set.aid_r, set.aid_g, set.aid_b],
+        [set.aid2_r, set.aid2_g, set.aid2_b],
+        [set.optional_r, set.optional_g, set.optional_b],
+        [set.joint_r, set.joint_g, set.joint_b],
+        [set.kojima_r, set.kojima_g, set.kojima_b],
+    ])
+}
+
+/// Apply one `param/coloringset.bin` preset to every part group of `col`, keeping camouflage and
+/// eye colour. 360 `AcsisPaintAdministrator::SetColorSet` (`0x8248da48`) fetches the six-colour
+/// record through `GetColorSet` (`0x8248d9c8` -> `0x8248d6c0` -> `0x8248c928`) and copies it into
+/// the working AcColor group at `+0xc + group * 0x18` for each selected paint category; the garage
+/// applies the set to the whole AC.
+pub fn apply_color_set(col: &mut AcColor, set: &ColoringSetSt) {
+    let colors = color_set_colors(set);
+    for group in &mut col.groups {
+        *group = colors;
+    }
+}
+
 /// Load camouflage pattern `ca{camo_id:04}` from `model/image/camouflage/camouflage_t.bnd|camouflage.tpf`
 /// (`0x824611b8` / `0x82460e58`) with a linear format so its 5-bit `R` channel decodes directly into
 /// palette indices `3..=6` (`optional, aid2, aid, base`).
@@ -668,6 +694,41 @@ pub fn material_with_custom_camo(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_set_preset_applies_all_six_channels_with_full_alpha() {
+        // GENERATED `param/coloringset.bin` row 101. 360 0x8248c928 packs each triplet as
+        // [R, G, B, 0xFF] and SetColorSet 0x8248da48 writes the six colors into every selected
+        // AcColor group (`+0xc + group * 0x18`).
+        let row = acvd_data::find(
+            acvd_data::generated::ac_unit::PARAM_COLORINGSET_BIN,
+            101,
+        )
+        .expect("coloringset 101");
+        let mut col = AcColor {
+            groups: [[[0, 0, 0, 0]; accolor::GROUP_COLORS]; accolor::GROUP_COUNT],
+            camo: [7; accolor::GROUP_COUNT],
+            eye: [1, 2, 3, 4],
+        };
+        apply_color_set(&mut col, &row.data);
+        for group in col.groups {
+            assert_eq!(group[accolor::CH_BASE], [122, 114, 93, 255]);
+            assert_eq!(group[accolor::CH_AID], [33, 32, 30, 255]);
+            assert_eq!(group[accolor::CH_AID2], [80, 78, 64, 255]);
+            assert_eq!(group[accolor::CH_OPTIONAL], [80, 78, 64, 255]);
+            assert_eq!(group[accolor::CH_JOINT], [80, 78, 64, 255]);
+            assert_eq!(group[accolor::CH_KOJIMA], [145, 138, 125, 255]);
+        }
+        assert_eq!(col.camo, [7; accolor::GROUP_COUNT], "camo unchanged");
+        assert_eq!(col.eye, [1, 2, 3, 4], "eye unchanged");
+        // Swatch channels read by GetColorSetCategory 0x8248d958: table 0x82024ff8 maps
+        // 0 -> base, 1 -> aid, 2 -> optional (3), 3 -> kojima (5).
+        let swatches = color_set_colors(&row.data);
+        assert_eq!(swatches[accolor::CH_BASE], [122, 114, 93, 255]);
+        assert_eq!(swatches[accolor::CH_AID], [33, 32, 30, 255]);
+        assert_eq!(swatches[accolor::CH_OPTIONAL], [80, 78, 64, 255]);
+        assert_eq!(swatches[accolor::CH_KOJIMA], [145, 138, 125, 255]);
+    }
 
     #[test]
     fn color5001_overlay_constants_match_360_order() {
