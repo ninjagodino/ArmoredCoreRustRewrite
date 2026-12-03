@@ -305,3 +305,51 @@
 0x8298bdc8,Missile_bulletWeightGate,Returns true when BulletWeight (runtime +0x298) is >0 and below the travelled distance; selects weight-scaled physics.,x360dis 0x8298bdc8
 0x829b17a0,Missile_crowdSpreadRadius,Salvo spread radius: lerp GroupCtrlMinSpread/MaxSpread (+0x68/+0x69) by distance/GroupCtrlSpreadDist (+0x6a).,x360dis 0x829b17a0
 0x829b1dc8,Missile_crowdDistribute,Crowd dispatch on CrowdType (+0x67) and per-type spread around the locked target; calls 0x829b17a0.,x360dis 0x829b1dc8
+0x829514e0,EnemyWeaponSlot_ctor,"Resolves ENEMY_WEAPON_ST row for the attack record weapon index; stores the row (+0), attack record (+4), index (+8), and flags (+0xc).",x360dis 0x829514e0; 0x82951750 getWeapon; ParamFile id 0x1f
+0x82951750,EnemyWeaponSlot_get,"Returns one 16-byte weapon slot (row, attack record, index) or the default slot when the index is invalid.",x360dis 0x82951750; callers 0x828c9270/0x828d1858/0x8293f090
+0x82950300,EnemyWeapon_polyId,"WeaponPolyID getter (row +0x04).",x360dis 0x82950300; caller 0x829518a8/0x829588f0
+0x82950310,EnemyWeapon_jconId,"WeaponJconID getter (row +0x02).",x360dis 0x82950310; callers 0x829407b8/0x82951830/0x829713b0
+0x82950320,EnemyWeapon_jconAbs,"WeaponJconID sign/absolute helper; feeds the same joint-control path as 0x82950310.",x360dis 0x82950320
+0x82950348,EnemyWeapon_lockDir,"WeaponLockDir bool getter (row +0x06); stored to weapon controller +0x90 by 0x8296a5f0.",x360dis 0x82950348; 0x8296a5f0
+0x82950360,EnemyWeapon_useAiVirtualTarget,"bUseAiVirtualTarget bool getter (row +0x23); selects the virtual target in 0x8296a908.",x360dis 0x82950360; 0x8296a908
+0x82950388,EnemyWeapon_chargeAnimId,"ShootChargeAnimId getter (row +0x14); 0x82942e00 plays the clip.",x360dis 0x82950388; 0x82942e00
+0x829503b4,EnemyWeapon_animeGroup,"ShootAnimeGroupID getter (row +0x18); falls back to slot index+1 when zero.",x360dis 0x829503b4
+0x829503f8,EnemyWeapon_polyCount,"WeaponPolyCount getter (row +0x1a); 0x82958918 selects poly_id+count or poly_id+index+1.",x360dis 0x829503f8; 0x82958918
+0x82950448,EnemyWeapon_stiffFrame,"ShootStiffFrame getter (row +0x26), frames; 0x8293f390 passes it to joint stiffness 0x82bf1660.",x360dis 0x82950448; 0x8293f390
+0x82950468,EnemyWeapon_bladeWaveHitLength,"BladeWaveHitLength getter (row +0x10) in metres; 0x8295b568 uses the blade-wave hit path when nonzero.",x360dis 0x82950468; 0x8295b568
+0x82950490,EnemyWeapon_selfHitEnable,"bSelfHitEnable getter (row +0x07); 0x8295b768 selects the self-hit-capable hit handler.",x360dis 0x82950490; 0x8295b768
+0x829504a8,EnemyWeapon_curvedFire,"bCurvedFire getter (row +0x2b); 0x8296d798 requires attack type 3.",x360dis 0x829504a8; 0x8296d798
+0x829504e0,EnemyWeapon_equipAnimId,"EquipAnimID getter (row +0x08), default 0xcc when zero; played by 0x82940bf0/0x82942c60.",x360dis 0x829504e0; 0x82940bf0
+0x82950500,EnemyWeapon_releaseAnimId,"ReleaseAnimID getter (row +0x0a), default 0xcd when zero.",x360dis 0x82950500
+0x82950520,EnemyWeapon_autoShootAfterEquip,"bAutoShootAfterEquip getter (row +0x0d); 0x82969880 runs the post-equip shot.",x360dis 0x82950520; 0x82969880
+0x829505b8,EnemyWeapon_snipePosRate,"BulletSnipePosDirectionRate getter (row +0x1d), percent; wrapped as a bool by 0x82950c18.",x360dis 0x829505b8; 0x82950c18
+0x82950608,EnemyWeapon_unDirectionRange,"BulletDir_UnDirectionRange getter (row +0x24), metres.",x360dis 0x82950608; vtable 0x820b7870 slot +0x80
+0x82950628,EnemyWeapon_useSnipePosFollow,"bUseSnipePosFollowMode getter (row +0x28); 0x829e65f8 gates the follow path.",x360dis 0x82950628; 0x829e65f8
+0x82950638,EnemyWeapon_snipeFollowRotSpeedX,"SnipePosFollowRotSpeedX getter (row +0x2c), degrees/frame; 0x829e6810 multiplies by deg2rad (0x8371c0e8).",x360dis 0x82950638; 0x829e6810
+0x82950648,EnemyWeapon_snipeFollowRotSpeedY,"SnipePosFollowRotSpeedY getter (row +0x30), degrees/frame.",x360dis 0x82950648; 0x829e6810
+0x82950658,EnemyWeapon_nameId,"weaponNameID getter (row +0x16); calls 0x82b1b3c0 type 7 for the weapon name text.",x360dis 0x82950658; 0x82b1b3c0
+0x82950688,EnemyWeapon_laserSightType,"LaserSightType getter (row +0x0c); 0x82955c80 builds the per-slot laser-sight mask.",x360dis 0x82950688; 0x82955c80
+0x82950b98,EnemyWeapon_coneRad,"ShootConeAngle getter: row +0x12 degrees * 0x8371c0e8 (deg2rad); consumed by 0x8296a380.",x360dis 0x82950b98; 0x8296a380; DAT_8371c0e8
+0x82950bc8,EnemyWeapon_bendSideRad,"ShootForceBendSideAngle getter: row +0x29 degrees * deg2rad; consumed by 0x8296ab88.",x360dis 0x82950bc8; 0x8296ab88
+0x82950bf0,EnemyWeapon_bendLengthRad,"ShootForceBendLengthAngle getter: row +0x2a degrees * deg2rad.",x360dis 0x82950bf0; 0x8296ab88
+0x8296a380,EnemyWeapon_applyConeAim,"Applies ShootConeAngle (radians) to the weapon aim before 0x82b6b2c8.",x360dis 0x8296a380; 0x8296b840 call
+0x8296ab88,EnemyWeapon_forceBendAim,"Tests/returns the force-bend direction from side/length angles; called by 0x8296b590/0x8296b840.",x360dis 0x8296ab88
+0x8296a5f0,EnemyWeaponController_ctor,"Weapon controller ctor: stores lock-dir +0x90, attack record +0x94, and vtable getter results +0xb4..+0xc8.",x360dis 0x8296a5f0
+0x8296a908,EnemyWeapon_virtualTarget,"Builds the AI virtual target position when bUseAiVirtualTarget is set.",x360dis 0x8296a908
+0x8296b840,EnemyWeapon_aimUpdate,"Per-tick enemy weapon aim/fire update; calls 0x8296a908, 0x8296ab88, 0x8296a380.",x360dis 0x8296b840
+0x8296bf38,EnemyWeapon_fireUpdate,"Firing update: auto-shoot-after-equip 0x82969880, then bullet direction and launch.",x360dis 0x8296bf38
+0x8291f7c8,EnemyBulletDir_selectMode,"Bullet direction mode chain: +0x7c radius -> +0x80 range -> +0x84 bias -> +0x88 snipe rate -> +0x8c zero lock.",x360dis 0x8291f7c8; vtable 0x820b7870
+0x8291c858,EnemyBulletDir_setMode,"Stores the selected EnemyBulletDir mode on the firing bullet.",x360dis 0x8291c858
+0x82955c80,EnemyWeapon_laserSightMask,"Builds the per-slot laser sight bit mask from LaserSightType; calls 0x82955aa0 for type 2.",x360dis 0x82955c80
+0x8295b568,EnemyWeapon_bladeWaveHit,"Blade-wave hit path selected when BladeWaveHitLength > 0; calls 0x82914eb0 with the length.",x360dis 0x8295b568
+0x8295b768,EnemyWeapon_selfHitHandler,"Selects the self-hit-capable hit handler when bSelfHitEnable is set.",x360dis 0x8295b768
+0x8296d798,EnemyWeapon_curvedFireGate,"Curved-fire slot +0x104: true only for attack record type 3 with bCurvedFire set.",x360dis 0x8296d798
+0x829e65f8,EnemyWeapon_snipeFollowGate,"Returns the snipe follow position when bUseSnipePosFollowMode is set and the target type matches.",x360dis 0x829e65f8
+0x829e6810,EnemyWeapon_snipeFollowStep,"Clamps snipe yaw/pitch per frame by rot speed * deg2rad * context scale; stores angles +0x24/+0x28.",x360dis 0x829e6810
+0x8293f390,EnemyWeapon_applyStiff,"Loops weapon slots, gets ShootStiffFrame and jcon id, then calls 0x82bf1660 per joint.",x360dis 0x8293f390
+0x82942e00,EnemyWeapon_playChargeAnim,"Plays ShootChargeAnimId when >=0; computes clip length and calls 0x82941e18/0x829404c0/0x8289a700.",x360dis 0x82942e00
+0x82940bf0,EnemyWeapon_playEquipAnim,"Plays EquipAnimID via 0x82bda8b8/0x82941a58.",x360dis 0x82940bf0
+0x82942c60,EnemyWeapon_playEquipAnim2,"Second equip-animation path (same EquipAnimID getter 0x829504e0).",x360dis 0x82942c60
+0x829518a8,EnemyWeapon_polyIdOffset,"Returns WeaponPolyID + caller index for muzzle/model selection.",x360dis 0x829518a8
+0x829588f0,EnemyWeapon_polyIdSlot,"Returns the slot's WeaponPolyID.",x360dis 0x829588f0
+0x82958918,EnemyWeapon_meshId,"Poly selection: count>0 -> poly_id+count, else poly_id+index+1.",x360dis 0x82958918

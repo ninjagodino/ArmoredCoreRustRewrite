@@ -16,6 +16,7 @@ use acvd_data::generated::enemy::{
     ENEMY_ENEMYBASICPARAM_BIN, ENEMY_ENEMYCOMMON_BIN, ENEMY_ENEMYHERIBEHAVIORPARAM_BIN,
     ENEMY_ENEMYMECHBEHAVIORPARAM_BIN, ENEMY_ENEMYPERFORMANCEPARAM_BIN, ENEMY_ENEMYWEAPON_BIN,
 };
+use acvd_sim::weapons::{EnemyBulletDirMode, EnemyWeaponSpec};
 use bevy::audio::AudioSource;
 use bevy::prelude::*;
 
@@ -70,6 +71,8 @@ pub enum WeaponRole {
 pub struct AiWeaponSlot {
     pub role: WeaponRole,
     pub gun: Gun,
+    /// `ENEMY_WEAPON_ST` firing/animation columns (`0x82950300..0x82950688`).
+    pub spec: EnemyWeaponSpec,
     pub min_range: f32,
     pub max_range: f32,
     /// Maximum horizontal aim error (degrees) required before pulling the trigger (`GetMuzzleOuterAngle`).
@@ -81,12 +84,24 @@ pub struct AiWeaponSlot {
     pub burst_left: u8,
     pub burst_timer: f32,
     pub wait_timer: f32,
+    /// `ShootStiffFrame` (`0x82950448` -> `0x82bf1660`): frames the joint stays locked
+    /// after a shot.
+    pub stiff_timer: f32,
+    /// Snipe-position follow angles (yaw, pitch) in radians (`0x829e6810`).
+    pub snipe_angles: Vec2,
+    pub snipe_ready: bool,
+    /// `bAutoShootAfterEquip` (`0x82950520`): skip the initial wait once.
+    pub equip_auto_pending: bool,
+    pub shot_index: u32,
+    /// Seconds of continuous lock for `BulletDir_ZeroErrorLockFrame` (`0x829505d8`).
+    pub lock_timer: f32,
 }
 
 impl AiWeaponSlot {
     fn new(
         role: WeaponRole,
         gun: Gun,
+        spec: EnemyWeaponSpec,
         min_range: f32,
         max_range: f32,
         muzzle_cone_deg: f32,
@@ -96,6 +111,7 @@ impl AiWeaponSlot {
         Self {
             role,
             gun,
+            spec,
             min_range,
             max_range,
             muzzle_cone_deg,
@@ -104,6 +120,12 @@ impl AiWeaponSlot {
             burst_left: 0,
             burst_timer: 0.0,
             wait_timer: 0.0,
+            stiff_timer: 0.0,
+            snipe_angles: Vec2::ZERO,
+            snipe_ready: false,
+            equip_auto_pending: false,
+            shot_index: 0,
+            lock_timer: 0.0,
         }
     }
 }
@@ -114,6 +136,8 @@ pub struct AiShot {
     pub gun: Gun,
     pub origin: Vec3,
     pub aim: Vec3,
+    /// `ShootChargeAnimId` (`0x82950388`) when non-negative, else 0.
+    pub fire_clip: u16,
 }
 
 /// Deterministic output of one `EnemyAi::step` tick.
@@ -123,6 +147,10 @@ pub struct AiStepOutput {
     pub yaw: f32,
     pub target_altitude: Option<f32>,
     pub shots: Vec<AiShot>,
+    /// `EquipAnimID` of the main weapon on the engage transition (`0x829504e0`).
+    pub equip_clip: u16,
+    /// `ReleaseAnimID` on the disengage transition (`0x82950500`).
+    pub release_clip: u16,
 }
 
 /// Per-target AI controller component attached to AC TEST enemies and test ACs.
@@ -210,13 +238,13 @@ impl EnemyAi {
             _ => 5.0,
         };
 
-        let resolve_slot = |ewep_row_id: u32| -> Option<Gun> {
+        let resolve_slot = |ewep_row_id: u32| -> Option<(Gun, EnemyWeaponSpec)> {
             if ewep_row_id == 0 {
                 return None;
             }
             let ewep = find(ENEMY_ENEMYWEAPON_BIN, ewep_row_id)?;
             let g = enemy_parts.weapon(ewep.data.weapon_id);
-            (g.kind != Kind::Skip).then_some(g)
+            (g.kind != Kind::Skip).then(|| (g, EnemyWeaponSpec::from_row(&ewep.data)))
         };
         let w0 = common.and_then(|c| resolve_slot(u32::from(c.weapon_id_00)));
         let w1 = common.and_then(|c| resolve_slot(u32::from(c.weapon_id_01)));
@@ -226,10 +254,11 @@ impl EnemyAi {
             Archetype::Tank => {
                 // `e1020_actest.lua`: boot/visible 300 m, cone 30 deg, start_stop 0.5 s,
                 // `GetMuzzleOuterAngle < 15`, `Op_ShootRifle` wait 0.1..0.5 s.
-                if let Some(g) = w0 {
+                if let Some((g, spec)) = w0 {
                     weapons.push(AiWeaponSlot::new(
                         WeaponRole::Main,
                         g,
+                        spec,
                         0.0,
                         300.0,
                         15.0,
@@ -242,10 +271,11 @@ impl EnemyAi {
             Archetype::Heli => {
                 // `e2020_actest.lua`: visible 300 m 180 deg, start_stop 0.5 s, fires
                 // `WEAPON_ID__SUB` (slot 1 = `2031` missile `8231`) when `distXZ < 150`.
-                if let Some(g) = w1.or(w0) {
+                if let Some((g, spec)) = w1.or(w0) {
                     weapons.push(AiWeaponSlot::new(
                         WeaponRole::Sub,
                         g,
+                        spec,
                         0.0,
                         150.0,
                         60.0,
@@ -258,10 +288,11 @@ impl EnemyAi {
             Archetype::AtkMt => {
                 // `e0010_actest.lua`: pre_visible 350 m / 120 deg, pre_hearing 100 m,
                 // start_stop 1.5 s, `Op_ShootMachinegun` when `distXZ < 280`.
-                if let Some(g) = w0 {
+                if let Some((g, spec)) = w0 {
                     weapons.push(AiWeaponSlot::new(
                         WeaponRole::Main,
                         g,
+                        spec,
                         0.0,
                         280.0,
                         25.0,
@@ -275,10 +306,11 @@ impl EnemyAi {
                 // `e0110_actest.lua`: visible 500 m / 60 deg, hearing 100 m, start_stop 0.5 s.
                 // `SNIPE`: main sniper cannon `8030` (`distXZ > 70`, angle < 3 deg, wait 1.0 s).
                 // `ESCAPE`: sub gatling `8031` (`distXZ < 250`, front).
-                if let Some(g) = w0 {
+                if let Some((g, spec)) = w0 {
                     weapons.push(AiWeaponSlot::new(
                         WeaponRole::Main,
                         g,
+                        spec,
                         70.0,
                         500.0,
                         5.0,
@@ -286,10 +318,11 @@ impl EnemyAi {
                         1.0,
                     ));
                 }
-                if let Some(g) = w1 {
+                if let Some((g, spec)) = w1 {
                     weapons.push(AiWeaponSlot::new(
                         WeaponRole::Sub,
                         g,
+                        spec,
                         0.0,
                         250.0,
                         25.0,
@@ -302,10 +335,11 @@ impl EnemyAi {
             Archetype::DefMt => {
                 // `e0210_actest.lua`: visible 350 m / 60 deg, hearing 40 m, start_stop 0.5 s.
                 // Main gatling `8060` when `distXZ <= 300` and angle < 15 deg.
-                if let Some(g) = w0 {
+                if let Some((g, spec)) = w0 {
                     weapons.push(AiWeaponSlot::new(
                         WeaponRole::Main,
                         g,
+                        spec,
                         0.0,
                         300.0,
                         15.0,
@@ -379,6 +413,7 @@ impl EnemyAi {
             weapons.push(AiWeaponSlot::new(
                 WeaponRole::Main,
                 arm.hands[0],
+                EnemyWeaponSpec::default(),
                 0.0,
                 max_r,
                 20.0,
@@ -397,6 +432,7 @@ impl EnemyAi {
             weapons.push(AiWeaponSlot::new(
                 WeaponRole::Sub,
                 arm.hands[1],
+                EnemyWeaponSpec::default(),
                 0.0,
                 max_r,
                 20.0,
@@ -409,6 +445,7 @@ impl EnemyAi {
             weapons.push(AiWeaponSlot::new(
                 WeaponRole::Shoulder,
                 arm.shoulder,
+                EnemyWeaponSpec::default(),
                 40.0,
                 450.0,
                 45.0,
@@ -480,6 +517,7 @@ impl EnemyAi {
         dt: f32,
     ) -> AiStepOutput {
         self.elapsed += dt;
+        let was_engaged = self.engaged;
         let frames = dt * TICK_RATE;
         for slot in &mut self.weapons {
             slot.gun.cooldown = (slot.gun.cooldown - frames).max(0.0);
@@ -494,6 +532,8 @@ impl EnemyAi {
                 yaw: self.yaw,
                 target_altitude: self.airborne.then_some(self.init_pos.y),
                 shots: Vec::new(),
+                equip_clip: 0,
+                release_clip: 0,
             };
         }
 
@@ -510,6 +550,8 @@ impl EnemyAi {
                 yaw: self.yaw,
                 target_altitude: self.airborne.then_some(self.init_pos.y),
                 shots: Vec::new(),
+                equip_clip: 0,
+                release_clip: 0,
             };
         }
 
@@ -792,6 +834,8 @@ impl EnemyAi {
 
         // Evaluate weapon firing (`GetMuzzleOuterAngle` + range + terrain LOS + reload/burst timers).
         let mut shots = Vec::new();
+        let mut equip_clip = 0u16;
+        let mut release_clip = 0u16;
         if !has_los {
             for slot in &mut self.weapons {
                 slot.burst_left = 0;
@@ -808,6 +852,8 @@ impl EnemyAi {
             let aim_target = player_pos + Vec3::Y * PLAYER_AIM_Y;
 
             for slot in &mut self.weapons {
+                slot.stiff_timer = (slot.stiff_timer - dt).max(0.0);
+                slot.lock_timer += dt;
                 let role_idx = match slot.role {
                     WeaponRole::Main => 0,
                     WeaponRole::Sub => 1,
@@ -821,18 +867,33 @@ impl EnemyAi {
                 }
                 let in_range = dist_3d >= slot.min_range && dist_3d <= slot.max_range;
                 let aimed = outer_angle_deg <= slot.muzzle_cone_deg;
+                let spec = slot.spec;
+                let mode = spec.bullet_dir_mode();
+
+                let mut aim_point = aim_target;
+                // `0x82950348`: without lock-dir the weapon fires along the body forward.
+                if !spec.weapon_lock_dir {
+                    aim_point = origin_base + new_forward * dist_3d;
+                }
+                let target_dir = (aim_point - origin_base).normalize_or_zero();
+                // `0x8296a380` / `0x8296ab88`: cone and force-bend acceptance.
+                let cone_ok = spec.aim_within_cone(new_forward, target_dir);
+                let ready =
+                    (slot.gun.cooldown <= 0.0 && slot.wait_timer <= 0.0) || slot.equip_auto_pending;
 
                 // Start a new burst when ready.
                 if slot.burst_left == 0
                     && in_range
                     && aimed
-                    && slot.gun.cooldown <= 0.0
-                    && slot.wait_timer <= 0.0
+                    && cone_ok
+                    && slot.stiff_timer <= 0.0
+                    && ready
                 {
                     slot.burst_left = slot
                         .burst_shots
                         .min(slot.gun.remaining.min(u8::MAX as u16) as u8);
                     slot.burst_timer = 0.0;
+                    slot.equip_auto_pending = false;
                 }
 
                 // Emit one round of the active burst when `burst_timer` hits 0.
@@ -841,7 +902,77 @@ impl EnemyAi {
                     let speed = slot.gun.init_speed.max(60.0);
                     let t_flight = (dist_3d / speed).min(1.5);
                     let lead_pos = aim_target + player_vel * (t_flight * 0.65);
-                    let aim_dir = (lead_pos - origin_base).normalize_or_zero();
+                    let mut target = if spec.b_use_ai_virtual_target {
+                        lead_pos
+                    } else {
+                        aim_target
+                    };
+                    if !spec.weapon_lock_dir {
+                        target = origin_base + new_forward * dist_3d;
+                    }
+                    let target = target - origin_base;
+
+                    // `0x829e6810`: snipe-position follow clamps yaw/pitch per frame.
+                    let follow_mode = spec.b_use_snipe_pos_follow_mode;
+                    if follow_mode {
+                        let (ty, tp) = yaw_pitch_of(target);
+                        let goal = Vec2::new(ty, tp);
+                        if !slot.snipe_ready {
+                            slot.snipe_angles = goal;
+                            slot.snipe_ready = true;
+                        }
+                        slot.snipe_angles =
+                            spec.snipe_follow_step(slot.snipe_angles, goal, frames.max(1.0));
+                    }
+                    // `0x829505b8`: deterministic percent gate for the snipe direction.
+                    let use_snipe = follow_mode
+                        && spec.bullet_snipe_pos_direction_rate > 0
+                        && ((slot
+                            .shot_index
+                            .wrapping_mul(37)
+                            .wrapping_add(u32::from(spec.weapon_name_id))
+                            .wrapping_add(u32::from(spec.weapon_poly_id)))
+                            % 100)
+                            < u32::from(spec.bullet_snipe_pos_direction_rate);
+                    let mut aim_dir = if use_snipe {
+                        yaw_pitch_dir(slot.snipe_angles.x, slot.snipe_angles.y)
+                    } else {
+                        target.normalize_or_zero()
+                    };
+
+                    // `0x8291f7c8` mode 0: scatter the target point inside the authored
+                    // radius. `0x829505d8` mode 6 shrinks that error over the lock frames.
+                    if mode == Some(EnemyBulletDirMode::TargetPoint) && aim_dir != Vec3::ZERO {
+                        let lock_scale = if spec.bullet_dir_zero_error_lock_frame > 0 {
+                            let total = spec.zero_error_lock_seconds().max(1e-3);
+                            (1.0 - (slot.lock_timer / total).clamp(0.0, 1.0)).max(0.0)
+                        } else {
+                            1.0
+                        };
+                        let radius =
+                            f32::from(spec.bullet_dir_max_target_point_radius) * lock_scale;
+                        if radius > 0.0 {
+                            let h = slot
+                                .shot_index
+                                .wrapping_mul(0x9e37_79b9)
+                                .wrapping_add(u32::from(spec.weapon_poly_id))
+                                .wrapping_add(u32::from(spec.weapon_name_id))
+                                .wrapping_add(u32::from(spec.shoot_anime_group_id));
+                            let ang = (h & 0xffff) as f32 / 65536.0 * std::f32::consts::TAU;
+                            let rad = ((h >> 16) & 0xffff) as f32 / 65536.0;
+                            let right = aim_dir.cross(Vec3::Y).normalize_or_zero();
+                            let up = right.cross(aim_dir).normalize_or_zero();
+                            let inv = 1.0 / dist_3d.max(1.0);
+                            aim_dir = (aim_dir
+                                + right * (ang.cos() * rad * radius * inv)
+                                + up * (ang.sin() * rad * radius * inv))
+                                .normalize_or_zero();
+                        }
+                    }
+
+                    // `0x8296ab88`: clamp the direction into the force-bend envelope.
+                    aim_dir = spec.bend_aim(new_forward, aim_dir);
+
                     if aim_dir != Vec3::ZERO {
                         let offset_side = match slot.role {
                             WeaponRole::Main => 1.2,
@@ -850,13 +981,21 @@ impl EnemyAi {
                         };
                         let right = new_forward.cross(Vec3::Y).normalize_or_zero();
                         let origin = origin_base + new_forward * 2.5 + right * offset_side;
+                        let fire_clip = if spec.shoot_charge_anim_id >= 0 {
+                            spec.shoot_charge_anim_id as u16
+                        } else {
+                            0
+                        };
                         shots.push(AiShot {
                             gun: slot.gun,
                             origin,
                             aim: aim_dir,
+                            fire_clip,
                         });
                         slot.gun.remaining = slot.gun.remaining.saturating_sub(1);
                         slot.burst_left = slot.burst_left.saturating_sub(1);
+                        slot.shot_index = slot.shot_index.wrapping_add(1);
+                        slot.stiff_timer = spec.stiff_frames() / TICK_RATE;
                         if slot.burst_left > 0 {
                             slot.burst_timer = slot.gun.burst_interval.max(4.0);
                         } else {
@@ -866,6 +1005,35 @@ impl EnemyAi {
                     }
                 }
             }
+        } else {
+            for slot in &mut self.weapons {
+                slot.lock_timer = 0.0;
+                slot.snipe_ready = false;
+            }
+        }
+
+        // `0x829504e0` / `0x82950500`: equip/release animation transitions; defaults
+        // 0xcc/0xcd come from the 360 getters when the row stores 0.
+        if self.engaged && !was_engaged {
+            equip_clip = self
+                .weapons
+                .iter()
+                .map(|s| s.spec.equip_anim_id)
+                .find(|id| *id != 0)
+                .unwrap_or(0xcc);
+            for slot in &mut self.weapons {
+                slot.equip_auto_pending = slot.spec.b_auto_shoot_after_equip;
+            }
+        } else if !self.engaged && was_engaged {
+            release_clip = self
+                .weapons
+                .iter()
+                .map(|s| s.spec.release_anim_id)
+                .find(|id| *id != 0)
+                .unwrap_or(0xcd);
+            for slot in &mut self.weapons {
+                slot.equip_auto_pending = false;
+            }
         }
 
         AiStepOutput {
@@ -873,6 +1041,8 @@ impl EnemyAi {
             yaw: self.yaw,
             target_altitude,
             shots,
+            equip_clip,
+            release_clip,
         }
     }
 
@@ -1055,6 +1225,18 @@ pub fn update(
             None
         };
 
+        let fire_clip = out
+            .shots
+            .iter()
+            .map(|s| s.fire_clip)
+            .find(|id| *id != 0)
+            .or(if out.equip_clip != 0 {
+                Some(out.equip_clip)
+            } else if out.release_clip != 0 {
+                Some(out.release_clip)
+            } else {
+                None
+            });
         if let Some(mut anim) = enemy_anim {
             anim.select_state(
                 ai.archetype,
@@ -1066,6 +1248,11 @@ pub fn update(
                 !out.shots.is_empty(),
                 dt,
             );
+            // `ShootChargeAnimId` / `EquipAnimID` / `ReleaseAnimID` override the
+            // locomotion clip for this tick when the model has that clip.
+            if let Some(id) = fire_clip {
+                anim.play(id, false, 1.0, 0.1);
+            }
             anim.step(dt, aim_yaw_pitch);
             anim.prev_yaw = out.yaw;
         }
@@ -1113,6 +1300,15 @@ fn wrap_angle(mut a: f32) -> f32 {
     a
 }
 
+fn yaw_pitch_of(dir: Vec3) -> (f32, f32) {
+    (dir.x.atan2(dir.z), dir.y.atan2(dir.x.hypot(dir.z)))
+}
+
+fn yaw_pitch_dir(yaw: f32, pitch: f32) -> Vec3 {
+    let cp = pitch.cos();
+    Vec3::new(yaw.sin() * cp, pitch.sin(), yaw.cos() * cp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,6 +1321,97 @@ mod tests {
             .join("..");
         let disc = Disc::open(&vfs::default_disc(&root)).ok()?;
         Some(EnemyParts::load(&disc))
+    }
+
+    fn enemy_spec(id: u32) -> EnemyWeaponSpec {
+        let row =
+            find(acvd_data::generated::enemy::ENEMY_ENEMYWEAPON_BIN, id).expect("enemy weapon row");
+        EnemyWeaponSpec::from_row(&row.data)
+    }
+
+    #[test]
+    fn enemy_slots_carry_the_enemy_weapon_st_row() {
+        let Some(parts) = load_enemy_parts() else {
+            return;
+        };
+        let tank = EnemyAi::for_enemy("e1020", Vec3::ZERO, 0.0, &parts);
+        let common = find(ENEMY_ENEMYCOMMON_BIN, 1020).expect("e1020 common row");
+        let ewep = find(ENEMY_ENEMYWEAPON_BIN, u32::from(common.data.weapon_id_00))
+            .expect("e1020 enemy weapon row");
+        assert_eq!(tank.weapons[0].spec, EnemyWeaponSpec::from_row(&ewep.data));
+
+        // SNP-MT main row 110: jcon 8, cone 2 deg, stiff 60 frames, bend 1/2 deg.
+        let snp = EnemyAi::for_enemy("e0110", Vec3::ZERO, 0.0, &parts);
+        assert_eq!(snp.weapons[0].spec, enemy_spec(110));
+        assert_eq!(snp.weapons[0].spec.shoot_stiff_frame, 60);
+    }
+
+    #[test]
+    fn enemy_weapon_stiff_frame_locks_the_joint_after_firing() {
+        let Some(parts) = load_enemy_parts() else {
+            return;
+        };
+        let mut snp = EnemyAi::for_enemy("e0110", Vec3::ZERO, 0.0, &parts);
+        let hp = TargetHealth::from_enemy("e0110");
+        let mut fired = false;
+        for _ in 0..120 {
+            let out = snp.step(
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, -120.0),
+                Vec3::ZERO,
+                true,
+                true,
+                &hp,
+                1.0 / 60.0,
+            );
+            if !out.shots.is_empty() {
+                fired = true;
+                assert!(
+                    (snp.weapons[0].stiff_timer - 1.0).abs() < 1e-4,
+                    "60 stiff frames = 1.0 s at 60 Hz"
+                );
+                break;
+            }
+        }
+        assert!(fired, "SNP-MT should fire at a target 120 m ahead");
+    }
+
+    #[test]
+    fn enemy_weapon_equip_and_release_clips_follow_engage_transitions() {
+        let Some(parts) = load_enemy_parts() else {
+            return;
+        };
+        let mut tank = EnemyAi::for_enemy("e1020", Vec3::ZERO, 0.0, &parts);
+        tank.weapons[0].spec = enemy_spec(3540);
+        let hp = TargetHealth::from_enemy("e1020");
+        let mut equip = 0;
+        for _ in 0..60 {
+            let out = tank.step(
+                Vec3::ZERO,
+                Vec3::new(0.0, 0.0, -120.0),
+                Vec3::ZERO,
+                true,
+                true,
+                &hp,
+                1.0 / 30.0,
+            );
+            equip = equip.max(out.equip_clip);
+        }
+        assert!(tank.engaged);
+        assert_eq!(equip, 204, "row 3540 EquipAnimID");
+
+        // Leaving the keep distance disengages and emits the release clip.
+        let out = tank.step(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, -2000.0),
+            Vec3::ZERO,
+            true,
+            true,
+            &hp,
+            1.0 / 30.0,
+        );
+        assert!(!tank.engaged);
+        assert_eq!(out.release_clip, 205, "row 3540 ReleaseAnimID");
     }
 
     #[test]

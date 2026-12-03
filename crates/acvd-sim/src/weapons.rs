@@ -17,10 +17,11 @@ use acvd_data::generated::bullet::{
     BULLET_BULLETSTATUSERROR_BIN, PARAM_BULLETHITSEPARAM_BIN, PARAM_BULLETHITSFXPARAM_BIN,
 };
 use acvd_data::generated::ctrl::AcCtrlParam;
+use acvd_data::generated::enemy::EnemyWeaponSt;
 use acvd_data::generated::sfx::PARAM_ACWEAPONSFXPARAM_BIN;
 use acvd_data::generated::sound::PARAM_ACWEAPONSOUNDPARAM_BIN;
 use acvd_data::{find, part_field};
-use glam::{Quat, Vec3};
+use glam::{Quat, Vec2, Vec3};
 
 use crate::damage::DamageType;
 use crate::ids::{NetId, ProjectileId};
@@ -320,6 +321,317 @@ pub struct MissileFlight {
     pub close_act_start_dist: f32,
     /// `CloseActStartFrame` (+0x5e): close-trigger minimum age, frames.
     pub close_act_start_frame: f32,
+}
+
+/// `ENEMY_WEAPON_ST` (`param/def/enemyweapon.def`, row size 0x44) reduced to the columns the
+/// 360 enemy weapon controller reads. The row for one slot is resolved by
+/// `0x829514e0` from the attack record's weapon id; every getter below is the matching
+/// 360 accessor in `0x82950300..0x82950688`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EnemyWeaponSpec {
+    /// `WeaponJconID` (+0x02): joint-control id of the weapon animation track (`0x82950310`).
+    pub weapon_jcon_id: i16,
+    /// `WeaponPolyID` (+0x04): first model/mesh id (`0x82950300`).
+    pub weapon_poly_id: u16,
+    /// `WeaponLockDir` (+0x06): bend the weapon toward the locked target (`0x82950348`).
+    pub weapon_lock_dir: bool,
+    /// `bSelfHitEnable` (+0x07): the weapon's own hit volume may hit its owner (`0x82950490`).
+    pub b_self_hit_enable: bool,
+    /// `EquipAnimID` (+0x08): clip played when the weapon is equipped (`0x829504e0`,
+    /// default 0xcc when the row is 0).
+    pub equip_anim_id: u16,
+    /// `ReleaseAnimID` (+0x0a): clip played when the weapon is released (`0x82950500`,
+    /// default 0xcd when the row is 0).
+    pub release_anim_id: u16,
+    /// `LaserSightType` (+0x0c): 0 none, 1/2 the two laser-sight behaviours (`0x82950688`).
+    pub laser_sight_type: i8,
+    /// `bAutoShootAfterEquip` (+0x0d): fire as soon as the equip action completes
+    /// (`0x82950520`, used by `0x82969880`).
+    pub b_auto_shoot_after_equip: bool,
+    /// `BladeWaveHitLength` (+0x10): blade-wave hit length in metres (`0x82950468`).
+    pub blade_wave_hit_length: u8,
+    /// `LaserSightEnable` (+0x11): extra laser-sight enable byte (`0x82955c80` uses the type).
+    pub laser_sight_enable: u8,
+    /// `ShootConeAngle` (+0x12): aim acceptance cone in degrees (`0x82950b98` -> `0x82b6b2c8`).
+    pub shoot_cone_angle: u16,
+    /// `ShootChargeAnimId` (+0x14): charge clip id, -1 none (`0x82950388` -> `0x82942e00`).
+    pub shoot_charge_anim_id: i16,
+    /// `weaponNameID` (+0x16): scan/HUD name id (`0x82950658` -> `0x82b1b3c0` type 7).
+    pub weapon_name_id: u8,
+    /// `ShootAnimeGroupID` (+0x18): attack animation group (`0x829503b4`).
+    pub shoot_anime_group_id: u16,
+    /// `WeaponPolyCount` (+0x1a): mesh count for the selected poly (`0x829503f8`).
+    pub weapon_poly_count: u16,
+    /// `BulletSnipePosDirectionRate` (+0x1d): percent of shots that use the snipe position
+    /// (`0x829505b8`, wrapped as a bool by `0x82950c18`).
+    pub bullet_snipe_pos_direction_rate: u8,
+    /// `BulletDir_MaxTargetPointRadius` (+0x1f): target-point scatter radius in metres
+    /// (`0x82950618`, direction mode 0 in `0x8291f7c8`).
+    pub bullet_dir_max_target_point_radius: u8,
+    /// `BulletDir_ZeroErrorLockFrame` (+0x20): frames until the aim error reaches zero
+    /// (`0x829505d8` converts to seconds with `1/60`).
+    pub bullet_dir_zero_error_lock_frame: u16,
+    /// `bUseAiVirtualTarget` (+0x23): use the AI virtual target instead of the raw target
+    /// position (`0x82950360` -> `0x8296a908`).
+    pub b_use_ai_virtual_target: bool,
+    /// `ShootStiffFrame` (+0x26): per-joint firing stiffness in frames (`0x82950448`,
+    /// applied by `0x8293f390` -> `0x82bf1660`).
+    pub shoot_stiff_frame: u16,
+    /// `bUseSnipePosFollowMode` (+0x28): enable the snipe-position follow path
+    /// (`0x82950628` -> `0x829e65f8`).
+    pub b_use_snipe_pos_follow_mode: bool,
+    /// `ShootForceBendSideAngle` (+0x29): horizontal force-bend limit in degrees
+    /// (`0x82950bc8`).
+    pub shoot_force_bend_side_angle: u8,
+    /// `ShootForceBendLengthAngle` (+0x2a): vertical force-bend limit in degrees
+    /// (`0x82950bf0`).
+    pub shoot_force_bend_length_angle: u8,
+    /// `bCurvedFire` (+0x2b): curved-fire flag; slot `+0x104` (`0x8296d798`) requires an
+    /// attack record of type 3.
+    pub b_curved_fire: bool,
+    /// `SnipePosFollowRotSpeedX` (+0x2c): yaw follow limit in degrees/frame
+    /// (`0x82950638`, `0x829e6810` multiplies by `deg2rad * context scale`).
+    pub snipe_pos_follow_rot_speed_x: f32,
+    /// `SnipePosFollowRotSpeedY` (+0x30): pitch follow limit in degrees/frame
+    /// (`0x82950648`).
+    pub snipe_pos_follow_rot_speed_y: f32,
+}
+
+/// `0x8371c0e8` = `0x3c8efa35` (`PI / 180`), used by every enemy-weapon angle getter
+/// (`0x82950b98`, `0x82950bc8`, `0x82950bf0`, `0x829e6810`).
+pub const ENEMY_WEAPON_DEG2RAD: f32 = 0.017_453_292_384_743_69;
+/// `0x82004408` = `0x3c888889` (`1 / 60`), the frame -> second scale in
+/// `BulletDir_ZeroErrorLockFrame` (`0x829505d8`).
+pub const ENEMY_WEAPON_FRAME_SECS: f32 = 0.016_666_667_535_901_07;
+
+/// Bullet direction mode selected by the enemy weapon fields in the `0x8291f7c8` chain.
+/// `0x8291c858` writes the integer mode ids 0 (target point), 5 (snipe position) and
+/// 6 (zero-error lock); curved fire is a separate vtable slot (`0x8296d798`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnemyBulletDirMode {
+    /// `BulletDir_MaxTargetPointRadius > 0` -> mode 0 (aim at a point inside the radius).
+    TargetPoint,
+    /// `BulletSnipePosDirectionRate > 0` -> mode 5 (snipe-position direction).
+    SnipePosition,
+    /// `BulletDir_ZeroErrorLockFrame > 0` -> mode 6 (error decays to zero).
+    ZeroErrorLock,
+    /// No direction column set but `bCurvedFire` is on -> curved missile fire
+    /// (`0x8296d798` slot `+0x104`).
+    Curved,
+}
+
+impl EnemyBulletDirMode {
+    /// Integer mode id written by `0x8291c858`; `Curved` is not part of that chain.
+    pub fn mode_id(self) -> Option<i32> {
+        match self {
+            Self::TargetPoint => Some(0),
+            Self::SnipePosition => Some(5),
+            Self::ZeroErrorLock => Some(6),
+            Self::Curved => None,
+        }
+    }
+}
+
+impl EnemyWeaponSpec {
+    /// Copies one generated `ENEMY_WEAPON_ST` row (0x44 bytes, `param/enemy/enemyweapon.bin`,
+    /// `system/paramlist.xml` resource 31 / ParamFile id 0x1f).
+    pub fn from_row(row: &EnemyWeaponSt) -> Self {
+        Self {
+            weapon_jcon_id: row.weapon_jcon_id,
+            weapon_poly_id: row.weapon_poly_id,
+            weapon_lock_dir: row.weapon_lock_dir != 0,
+            b_self_hit_enable: row.b_self_hit_enable != 0,
+            equip_anim_id: row.equip_anim_id,
+            release_anim_id: row.release_anim_id,
+            laser_sight_type: row.laser_sight_type,
+            b_auto_shoot_after_equip: row.b_auto_shoot_after_equip != 0,
+            blade_wave_hit_length: row.blade_wave_hit_length,
+            laser_sight_enable: row.laser_sight_enable,
+            shoot_cone_angle: row.shoot_cone_angle,
+            shoot_charge_anim_id: row.shoot_charge_anim_id,
+            weapon_name_id: row.weapon_name_id,
+            shoot_anime_group_id: row.shoot_anime_group_id,
+            weapon_poly_count: row.weapon_poly_count,
+            bullet_snipe_pos_direction_rate: row.bullet_snipe_pos_direction_rate,
+            bullet_dir_max_target_point_radius: row.bullet_dir_max_target_point_radius,
+            bullet_dir_zero_error_lock_frame: row.bullet_dir_zero_error_lock_frame,
+            b_use_ai_virtual_target: row.b_use_ai_virtual_target != 0,
+            shoot_stiff_frame: row.shoot_stiff_frame,
+            b_use_snipe_pos_follow_mode: row.b_use_snipe_pos_follow_mode != 0,
+            shoot_force_bend_side_angle: row.shoot_force_bend_side_angle,
+            shoot_force_bend_length_angle: row.shoot_force_bend_length_angle,
+            b_curved_fire: row.b_curved_fire != 0,
+            snipe_pos_follow_rot_speed_x: row.snipe_pos_follow_rot_speed_x,
+            snipe_pos_follow_rot_speed_y: row.snipe_pos_follow_rot_speed_y,
+        }
+    }
+
+    /// `0x829518a8`: base poly id plus the caller's mesh offset.
+    pub fn poly_id(&self, index: u16) -> u16 {
+        self.weapon_poly_id.wrapping_add(index)
+    }
+
+    /// `0x82958918`: a positive poly count selects `poly_id + count`, otherwise the mesh is
+    /// `poly_id + index + 1` (weapon polies start at 1).
+    pub fn mesh_id(&self, index: u16) -> u16 {
+        if self.weapon_poly_count > 0 {
+            self.weapon_poly_id.wrapping_add(self.weapon_poly_count)
+        } else {
+            self.weapon_poly_id.wrapping_add(index.wrapping_add(1))
+        }
+    }
+
+    /// `0x82950b98`: `ShootConeAngle` degrees -> radians.
+    pub fn cone_rad(&self) -> f32 {
+        f32::from(self.shoot_cone_angle) * ENEMY_WEAPON_DEG2RAD
+    }
+
+    /// `0x82950bc8`: `ShootForceBendSideAngle` degrees -> radians.
+    pub fn bend_side_rad(&self) -> f32 {
+        f32::from(self.shoot_force_bend_side_angle) * ENEMY_WEAPON_DEG2RAD
+    }
+
+    /// `0x82950bf0`: `ShootForceBendLengthAngle` degrees -> radians.
+    pub fn bend_length_rad(&self) -> f32 {
+        f32::from(self.shoot_force_bend_length_angle) * ENEMY_WEAPON_DEG2RAD
+    }
+
+    /// `0x82950448` + `0x8293f390` (`0x82bf1660`): stiffness is authored in frames.
+    pub fn stiff_frames(&self) -> f32 {
+        f32::from(self.shoot_stiff_frame)
+    }
+
+    /// `0x829505d8`: lock-error frames -> seconds (`1/60`).
+    pub fn zero_error_lock_seconds(&self) -> f32 {
+        f32::from(self.bullet_dir_zero_error_lock_frame) * ENEMY_WEAPON_FRAME_SECS
+    }
+
+    /// `0x829505b8`: snipe-position direction rate, 0..100 percent.
+    pub fn snipe_pos_direction_percent(&self) -> u8 {
+        self.bullet_snipe_pos_direction_rate.min(100)
+    }
+
+    /// `0x829e6810`: per-tick yaw/pitch follow limit in radians.
+    pub fn follow_rot_rad_per_frame(&self) -> Vec2 {
+        Vec2::new(
+            self.snipe_pos_follow_rot_speed_x.abs() * ENEMY_WEAPON_DEG2RAD,
+            self.snipe_pos_follow_rot_speed_y.abs() * ENEMY_WEAPON_DEG2RAD,
+        )
+    }
+
+    /// `0x82955c80`: builds the per-slot laser-sight bit mask and keeps the last type.
+    /// Types 1 and 2 set a slot bit; `LaserSightEnable` is the extra enable byte.
+    pub fn laser_sight_bits(specs: &[Self]) -> (u32, i8) {
+        let mut mask = 0u32;
+        let mut last = 0i8;
+        for (slot, spec) in specs.iter().take(32).enumerate() {
+            if (1..=2).contains(&spec.laser_sight_type) {
+                mask |= 1 << slot;
+                last = spec.laser_sight_type;
+            }
+        }
+        (mask, last)
+    }
+
+    /// Whether any laser-sight column is set for this slot.
+    pub fn laser_sight_active(&self) -> bool {
+        self.laser_sight_type > 0 || self.laser_sight_enable != 0
+    }
+
+    /// Direction-mode chain from `0x8291f7c8`: target-point radius (slot `+0x7c`) ->
+    /// snipe-position rate (`+0x88`) -> zero-error lock (`+0x8c`). `bCurvedFire`
+    /// (`0x8296d798`, slot `+0x104`) is the fallback for curved missiles.
+    pub fn bullet_dir_mode(&self) -> Option<EnemyBulletDirMode> {
+        if self.bullet_dir_max_target_point_radius > 0 {
+            Some(EnemyBulletDirMode::TargetPoint)
+        } else if self.bullet_snipe_pos_direction_rate > 0 {
+            Some(EnemyBulletDirMode::SnipePosition)
+        } else if self.bullet_dir_zero_error_lock_frame > 0 {
+            Some(EnemyBulletDirMode::ZeroErrorLock)
+        } else if self.b_curved_fire {
+            Some(EnemyBulletDirMode::Curved)
+        } else {
+            None
+        }
+    }
+
+    /// `0x8296ab88`: with force-bend angles set, the target must lie inside the bend
+    /// envelope; otherwise `0x8296a380` accepts it inside `ShootConeAngle` (radians).
+    pub fn aim_within_cone(&self, forward: Vec3, target_dir: Vec3) -> bool {
+        let forward = forward.normalize_or_zero();
+        let target_dir = target_dir.normalize_or_zero();
+        if forward == Vec3::ZERO || target_dir == Vec3::ZERO {
+            return false;
+        }
+        let side = self.bend_side_rad();
+        let length = self.bend_length_rad();
+        if side > 0.0 || length > 0.0 {
+            let (yaw, pitch) = relative_yaw_pitch(forward, target_dir);
+            yaw.abs() <= side + 1e-5 && pitch.abs() <= length + 1e-5
+        } else if self.cone_rad() > 0.0 {
+            forward.dot(target_dir).clamp(-1.0, 1.0).acos() <= self.cone_rad() + 1e-5
+        } else {
+            // No cone and no force-bend angles: the row does not constrain the aim.
+            true
+        }
+    }
+
+    /// `0x8296ab88` / `0x8296a380`: clamps the aim to the force-bend side/length angles.
+    /// A zero pair returns the target direction unchanged.
+    pub fn bend_aim(&self, forward: Vec3, target_dir: Vec3) -> Vec3 {
+        let forward = forward.normalize_or_zero();
+        let target_dir = target_dir.normalize_or_zero();
+        if forward == Vec3::ZERO || target_dir == Vec3::ZERO {
+            return target_dir;
+        }
+        let side = self.bend_side_rad();
+        let length = self.bend_length_rad();
+        if side <= 0.0 && length <= 0.0 {
+            return target_dir;
+        }
+        let (yaw, pitch) = relative_yaw_pitch(forward, target_dir);
+        let (fy, fp) = yaw_pitch(forward);
+        let yaw = fy + yaw.clamp(-side, side);
+        let pitch = (fp + pitch.clamp(-length, length)).clamp(
+            -std::f32::consts::FRAC_PI_2 + 1e-4,
+            std::f32::consts::FRAC_PI_2 - 1e-4,
+        );
+        yaw_pitch_dir(yaw, pitch)
+    }
+
+    /// `0x829e6810`: step a (yaw, pitch) pair toward the target by at most the authored
+    /// degrees/frame. The 360 multiplies by `deg2rad` and a context scale (`f30`);
+    /// `frame_scale` carries that scale (1.0 for one fixed 60 Hz tick).
+    pub fn snipe_follow_step(&self, current: Vec2, target: Vec2, frame_scale: f32) -> Vec2 {
+        let step = self.follow_rot_rad_per_frame() * frame_scale;
+        let delta = (target - current).clamp(-step, step);
+        current + delta
+    }
+}
+
+fn yaw_pitch(dir: Vec3) -> (f32, f32) {
+    (dir.x.atan2(dir.z), dir.y.atan2(dir.x.hypot(dir.z)))
+}
+
+fn yaw_pitch_dir(yaw: f32, pitch: f32) -> Vec3 {
+    let cp = pitch.cos();
+    Vec3::new(yaw.sin() * cp, pitch.sin(), yaw.cos() * cp)
+}
+
+fn wrap_rad(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+fn relative_yaw_pitch(forward: Vec3, target: Vec3) -> (f32, f32) {
+    let (fy, fp) = yaw_pitch(forward);
+    let (ty, tp) = yaw_pitch(target);
+    (wrap_rad(ty - fy), tp - fp)
 }
 
 /// Melee blade parameters from `bullet/bulletblade.bin` and `acvparts.bin` category 10.
@@ -2571,6 +2883,168 @@ pub fn blade_pose() -> u8 {
 mod tests {
     use super::*;
     use crate::stats;
+    use acvd_data::find;
+    use acvd_data::generated::enemy::ENEMY_ENEMYWEAPON_BIN;
+
+    fn enemy_spec(id: u32) -> EnemyWeaponSpec {
+        let row = find(ENEMY_ENEMYWEAPON_BIN, id).expect("enemy weapon row");
+        EnemyWeaponSpec::from_row(&row.data)
+    }
+
+    #[test]
+    fn enemy_weapon_spec_row_110_matches_360_getters() {
+        // `0x82950310` jcon, `0x82950300` poly id, `0x82950348` lock dir,
+        // `0x82950360` virtual target, `0x82950b98` cone, `0x82950448` stiff,
+        // `0x82950bc8`/`0x82950bf0` bend, `0x82950638`/`0x82950648` follow speed.
+        let spec = enemy_spec(110);
+        assert_eq!(spec.weapon_jcon_id, 8);
+        assert_eq!(spec.weapon_poly_id, 101);
+        assert!(spec.weapon_lock_dir);
+        assert!(spec.b_use_ai_virtual_target);
+        assert_eq!(spec.shoot_cone_angle, 2);
+        assert!((spec.cone_rad() - 2.0 * ENEMY_WEAPON_DEG2RAD).abs() < 1e-6);
+        assert_eq!(spec.shoot_stiff_frame, 60);
+        assert_eq!(spec.stiff_frames(), 60.0);
+        assert_eq!(spec.shoot_force_bend_side_angle, 1);
+        assert_eq!(spec.shoot_force_bend_length_angle, 2);
+        assert!((spec.bend_side_rad() - ENEMY_WEAPON_DEG2RAD).abs() < 1e-6);
+        assert!((spec.snipe_pos_follow_rot_speed_x - 0.26).abs() < 1e-6);
+        // `0x829518a8`: poly id plus the caller's mesh offset.
+        assert_eq!(spec.poly_id(3), 104);
+        // `0x82958918`: positive count selects `poly_id + count`.
+        assert_eq!(spec.weapon_poly_count, 1);
+        assert_eq!(spec.mesh_id(0), 102);
+    }
+
+    #[test]
+    fn enemy_weapon_mesh_without_poly_count_uses_index_plus_one() {
+        // Row 5071 has poly 101 and count 0; `0x82958918` falls back to index + 1.
+        let spec = enemy_spec(5071);
+        assert_eq!(spec.weapon_poly_count, 0);
+        assert_eq!(spec.mesh_id(0), 102);
+        assert_eq!(spec.mesh_id(4), 106);
+    }
+
+    #[test]
+    fn enemy_weapon_laser_sight_mask_uses_type() {
+        // `0x82955c80` sets a bit for types 1/2 and keeps the last type; row 5071 has
+        // type 1 + `laser_sight_enable` 1, row 9038 has neither.
+        let specs = [enemy_spec(5071), enemy_spec(9038)];
+        let (mask, last) = EnemyWeaponSpec::laser_sight_bits(&specs);
+        assert_eq!(mask, 0b1);
+        assert_eq!(last, 1);
+        assert!(specs[0].laser_sight_active());
+        assert!(!specs[1].laser_sight_active());
+    }
+
+    #[test]
+    fn enemy_weapon_bullet_direction_mode_order() {
+        // `0x8291f7c8` checks target-point radius (slot +0x7c), then snipe rate (+0x88),
+        // then zero-error lock (+0x8c). Row 9038 sets all three.
+        let mut spec = enemy_spec(9038);
+        assert_eq!(
+            spec.bullet_dir_mode(),
+            Some(EnemyBulletDirMode::TargetPoint)
+        );
+        assert_eq!(
+            spec.bullet_dir_mode().unwrap().mode_id(),
+            Some(0),
+            "0x8291c858 target-point mode id"
+        );
+
+        spec.bullet_dir_max_target_point_radius = 0;
+        assert_eq!(
+            spec.bullet_dir_mode(),
+            Some(EnemyBulletDirMode::SnipePosition)
+        );
+        spec.bullet_snipe_pos_direction_rate = 0;
+        assert_eq!(
+            spec.bullet_dir_mode(),
+            Some(EnemyBulletDirMode::ZeroErrorLock)
+        );
+        spec.bullet_dir_zero_error_lock_frame = 0;
+        spec.b_curved_fire = true;
+        assert_eq!(spec.bullet_dir_mode(), Some(EnemyBulletDirMode::Curved));
+    }
+
+    #[test]
+    fn enemy_weapon_zero_error_lock_frames_scale_by_1_over_60() {
+        // `0x829505d8`: 9999 frames * `0x82004408` (1/60).
+        let spec = enemy_spec(9038);
+        assert_eq!(spec.bullet_dir_zero_error_lock_frame, 9999);
+        assert!((spec.zero_error_lock_seconds() - 166.65).abs() < 1e-3);
+        assert_eq!(spec.snipe_pos_direction_percent(), 100);
+    }
+
+    #[test]
+    fn enemy_weapon_cone_and_force_bend_acceptance() {
+        // `0x8296ab88` uses the side/length bend angles; `0x8296a380` uses the cone when
+        // both bend angles are zero.
+        let spec = enemy_spec(110);
+        let forward = Vec3::Z;
+        let one_deg = Quat::from_rotation_y(ENEMY_WEAPON_DEG2RAD) * forward;
+        let two_deg = Quat::from_rotation_y(2.0 * ENEMY_WEAPON_DEG2RAD) * forward;
+        let three_deg = Quat::from_rotation_y(3.0 * ENEMY_WEAPON_DEG2RAD) * forward;
+        assert!(spec.aim_within_cone(forward, one_deg));
+        assert!(!spec.aim_within_cone(forward, two_deg));
+
+        // Bend envelope: 1 deg side / 2 deg length around the forward axis.
+        let bent = spec.bend_aim(forward, three_deg);
+        let yaw = bent.x.atan2(bent.z);
+        assert!((yaw - ENEMY_WEAPON_DEG2RAD).abs() < 1e-5);
+
+        // Without bend angles the 2 deg cone is the acceptance test.
+        let cone_only = EnemyWeaponSpec {
+            shoot_cone_angle: 2,
+            ..Default::default()
+        };
+        assert!(cone_only.aim_within_cone(forward, two_deg));
+        assert!(!cone_only.aim_within_cone(forward, three_deg));
+    }
+
+    #[test]
+    fn enemy_weapon_snipe_follow_step_clamps_per_frame() {
+        // `0x829e6810`: delta is clamped to `deg/frame * deg2rad * scale`.
+        let spec = enemy_spec(110);
+        let step = spec.follow_rot_rad_per_frame();
+        assert!((step.x - 0.26 * ENEMY_WEAPON_DEG2RAD).abs() < 1e-6);
+        let start = Vec2::ZERO;
+        let target = Vec2::new(1.0, -1.0);
+        let next = spec.snipe_follow_step(start, target, 1.0);
+        assert!((next.x - step.x).abs() < 1e-6);
+        assert!((next.y + step.y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn enemy_weapon_equip_release_charge_and_name_columns() {
+        // `0x829504e0`/`0x82950500` equip/release anims (row 3540 = 0xcc/0xcd),
+        // `0x82950520` auto shoot, `0x82950388`/`0x82942e00` charge anim (row 7211),
+        // `0x82950658` weapon name id, `0x829503b4` anime group.
+        let drop = enemy_spec(3540);
+        assert_eq!(drop.equip_anim_id, 204);
+        assert_eq!(drop.release_anim_id, 205);
+        assert!(drop.b_auto_shoot_after_equip);
+        assert_eq!(drop.weapon_name_id, 102);
+        assert_eq!(drop.shoot_anime_group_id, 1);
+        assert_eq!(drop.mesh_id(0), 113);
+
+        let aa = enemy_spec(7211);
+        assert_eq!(aa.shoot_charge_anim_id, 242);
+        assert_eq!(aa.shoot_anime_group_id, 1);
+    }
+
+    #[test]
+    fn enemy_weapon_self_hit_blade_wave_and_virtual_target_columns() {
+        // Row 4053: `b_self_hit_enable` (+0x07) via `0x82950490`, virtual target via
+        // `0x82950360`; row 3511: blade-wave hit length 20 m via `0x82950468`.
+        let crab = enemy_spec(4053);
+        assert!(crab.b_self_hit_enable);
+        assert!(crab.b_use_ai_virtual_target);
+        assert_eq!(crab.mesh_id(0), 115);
+
+        let blade = enemy_spec(3511);
+        assert_eq!(blade.blade_wave_hit_length, 20);
+    }
 
     fn default_armament() -> Armament {
         let loadout = stats::default_loadout();
