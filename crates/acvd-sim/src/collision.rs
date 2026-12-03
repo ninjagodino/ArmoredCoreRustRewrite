@@ -619,8 +619,8 @@ impl Collision {
     /// Returns `Some((t, hit_point, normal))` for the earliest intersection with `t` in `0.0..=1.0`,
     /// where `normal` is a unit vector facing `origin`.
     pub fn raycast(&self, origin: Vec3, end: Vec3, filter: RayFilter) -> Option<(f32, Vec3, Vec3)> {
-        self.raycast_with_prop(origin, end, filter)
-            .map(|(t, at, n, _)| (t, at, n))
+        self.raycast_detailed(origin, end, filter)
+            .map(|(t, at, n, _, _)| (t, at, n))
     }
 
     /// Like [`Collision::raycast`], also returning `Some(prop_id)` when the earliest hit belongs
@@ -631,12 +631,33 @@ impl Collision {
         end: Vec3,
         filter: RayFilter,
     ) -> Option<(f32, Vec3, Vec3, Option<u32>)> {
+        self.raycast_detailed(origin, end, filter)
+            .map(|(t, at, n, prop, _)| (t, at, n, prop))
+    }
+
+    /// Like [`Collision::raycast_with_prop`], also returning the HMD [`GroundSurface`] of the
+    /// earliest hit (synthetic planes report `Water` or `Default`).
+    pub fn raycast_with_surface(
+        &self,
+        origin: Vec3,
+        end: Vec3,
+        filter: RayFilter,
+    ) -> Option<(f32, Vec3, Vec3, Option<u32>, GroundSurface)> {
+        self.raycast_detailed(origin, end, filter)
+    }
+
+    fn raycast_detailed(
+        &self,
+        origin: Vec3,
+        end: Vec3,
+        filter: RayFilter,
+    ) -> Option<(f32, Vec3, Vec3, Option<u32>, GroundSurface)> {
         let delta = end - origin;
         if delta.length_squared() < 1e-12 {
             return None;
         }
         let mut best_t = 1.0_f32;
-        let mut best: Option<(f32, Vec3, Vec3, Option<u32>)> = None;
+        let mut best: Option<(f32, Vec3, Vec3, Option<u32>, GroundSurface)> = None;
 
         // Test synthetic planes (`--plane` / `--water`).
         for p in &self.planes {
@@ -653,7 +674,12 @@ impl Collision {
             if t >= 0.0 && t <= best_t {
                 best_t = t;
                 let n = if delta.y < 0.0 { Vec3::Y } else { Vec3::NEG_Y };
-                best = Some((t, origin + delta * t, n, None));
+                let surface = if p.layer == Layer::Water {
+                    GroundSurface::Water
+                } else {
+                    GroundSurface::Default
+                };
+                best = Some((t, origin + delta * t, n, None, surface));
             }
         }
 
@@ -666,7 +692,7 @@ impl Collision {
                 if let Some((t, n)) = segment_hits_tri(origin, delta, h.a, h.b, h.c, best_t) {
                     best_t = t;
                     let prop = (h.prop_id != 0).then_some(h.prop_id);
-                    best = Some((t, origin + delta * t, n, prop));
+                    best = Some((t, origin + delta * t, n, prop, h.surface));
                 }
             }
             return best;
@@ -700,7 +726,7 @@ impl Collision {
                     if let Some((t, n)) = segment_hits_tri(origin, delta, h.a, h.b, h.c, best_t) {
                         best_t = t;
                         let prop = (h.prop_id != 0).then_some(h.prop_id);
-                        best = Some((t, origin + delta * t, n, prop));
+                        best = Some((t, origin + delta * t, n, prop, h.surface));
                     }
                 }
             } else {

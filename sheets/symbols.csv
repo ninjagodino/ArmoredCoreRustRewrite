@@ -1,4 +1,4 @@
-addr,name,summary,evidence
+﻿addr,name,summary,evidence
 0x8237ba68,HighBoostState_stepPhase1,"High Boost trigger phase 1 step: charge acceleration and EN drain per tick.","Ghidra USER_DEFINED function symbol (2026-11-27 export); docs/archive.md ""High Boost and Boost Charge"""
 0x8237bbf8,HighBoostState_chargeCurve,"High Boost charge acceleration curve.","Ghidra USER_DEFINED function symbol (2026-11-27 export)"
 0x8237bec8,HighBoostState_ctor,"Constructs the High Boost state.","Ghidra USER_DEFINED function symbol (2026-11-27 export)"
@@ -281,3 +281,9 @@ addr,name,summary,evidence
 0x82a5bff0,MapDraw_blinkSetup,Builds the blinking-light runtime record from the draw param.,0x82a5bff0 calls 0x828ab218 twice; called by 0x82a5bb08
 0x824a8bc0,AppMenuMoviePlayer_ctor,Front-end movie player constructor (param/movieplayinfo.bin family).,MoviePlayInfo param_coverage proof; 0x824a8bc0 MoviePlayer.cpp string 0x82028040
 0x836b1dc8,Scr_CreateMoviePlayer,Script binding that creates the front-end movie player.,0x836b1dc8 string Scr_CreateMoviePlayer
+0x829ee2c8,BullethitParam_surfacePair,"Switch on HMD material id; returns the bullethitsfxparam row (bullet, map) i16 pair for that material.","py tools/x360dis/x360dis.py --func 0x829ee2c8: calls 0x82b9da38, jump table at 0x829ee303, reads lhz pairs +0x0..+0x4a; material table 0x8371d460"
+0x82b9da38,HmdMaterial_id,"Returns the HMD material id (0..23) from the material name table entry.","py tools/x360dis/x360dis.py --range 0x82b9da38 0x82b9da4c: table 0x8371d460 entry stride 0x10, returns +0x4"
+0x829c33b8,BulletGlue_ctor,"Copies BULLET__GLUE_ST row fields (+0x20 bullet_id, +0x24 air_cp, +0x28 gravity, +0x30..+0x38 search/fuse, +0x40..+0x48 shoot params) into the glue actor.","py tools/x360dis/x360dis.py --func 0x829c33b8; callers 0x8295b920/0x8296aac8/0x8296bf38/0x829e37e0"
+0x82ce6ed0,BulletHitDecal_setParams,"Copies the full BULLETDECAL_PARAM_ST row (38 floats +0x0..+0x94 and ids +0x98..+0xa0) into the impact-decal runtime object.","py tools/x360dis/x360dis.py --func 0x82ce6ed0 (copies +0x0..+0xa0); caller 0x82c447d0 passes row+0x30"
+0x82c447d0,BulletHitDecal_spawn,"Bullet impact decal spawner: copies the decal row via 0x82ce6ed0 then submits it to 0x82cf0218.","py tools/x360dis/x360dis.py --range 0x82c447c0 0x82c44880; calls 0x82ce6ed0 and 0x82cf0218"
+0x82b7df50,BulletStatusError_applyPerf,"Reads status-error performance halfwords (+0x28 life/leg_move, +0x2a leg_stability, +0x2c gene_en, +0x2e gene_ow) and writes float multipliers into the status object.","py tools/x360dis/x360dis.py --func 0x82b7df50: lha +0x28..+0x2e, stfs +0x60/+0x64/+0x68/+0x6c; 44 vtable slots"

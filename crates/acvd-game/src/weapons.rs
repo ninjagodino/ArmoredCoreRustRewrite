@@ -29,9 +29,9 @@ use acvd_data::generated::ac_unit::{AcAssemblyDesignSt, PARAM_ACMOTION_BIN};
 use acvd_data::generated::bullet::{
     BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN, BULLET_BULLETENERGY_BIN,
     BULLET_BULLETEXPLOSION_BIN, BULLET_BULLETMISSILE_BIN, BULLET_BULLETRIGID_BIN,
-    BULLET_BULLETSTATUSERROR_BIN, PARAM_BULLETHITSEPARAM_BIN, PARAM_BULLETHITSFXPARAM_BIN,
-    PARAM_ENEMY_BULLET_ENEMYBULLETENERGY_BIN, PARAM_ENEMY_BULLET_ENEMYBULLETMISSILE_BIN,
-    PARAM_ENEMY_BULLET_ENEMYBULLETRIGID_BIN,
+    BULLET_BULLETSTATUSERROR_BIN, BullethitParamSt, PARAM_BULLETHITSEPARAM_BIN,
+    PARAM_BULLETHITSFXPARAM_BIN, PARAM_ENEMY_BULLET_ENEMYBULLETENERGY_BIN,
+    PARAM_ENEMY_BULLET_ENEMYBULLETMISSILE_BIN, PARAM_ENEMY_BULLET_ENEMYBULLETRIGID_BIN,
 };
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::sfx::{PARAM_ACWEAPONSFXPARAM_BIN, PARAM_ENEMYWEAPONSFXPARAM_BIN};
@@ -50,7 +50,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use crate::assemble::Placement;
-use crate::collision::{Collision, RayFilter, RAY_HALF};
+use crate::collision::{Collision, GroundSurface, RayFilter, RAY_HALF};
 use crate::control::{BladeLaunch, BladePhase, Held, Pilot, Piloting, ReadyCamera};
 use crate::damage::{self, DamageType, PlayerHealth, SpeedWeightScale};
 use crate::hud::Status;
@@ -968,6 +968,9 @@ pub struct Fx {
     pub after_accel: i32,
     /// `acweaponsfxparam.delete_sfx_id` (missile detonation fallback VFX).
     pub delete_fx: i32,
+    /// `bullethitsfxparam` row for this weapon's `hit_sfx_type`; its per-surface pairs are
+    /// selected by the 360 map-hit switch `0x829ee2c8`.
+    pub hit_row: Option<&'static BullethitParamSt>,
 }
 
 /// Target hit sound cue ids (`param/bullethitseparam.bin`, `acv2_se_bombs.fev` `w%08d`).
@@ -1214,6 +1217,7 @@ pub struct Projectile {
     hit: i32,
     hit_low: i32,
     hit_hi: i32,
+    map_hit: Option<&'static BullethitParamSt>,
     hit_se: HitSe,
     pub blast: Option<ImpactBlast>,
 }
@@ -1241,6 +1245,7 @@ impl Projectile {
             hit: gun.fx.hit,
             hit_low: gun.fx.hit_low,
             hit_hi: gun.fx.hit_hi,
+            map_hit: gun.fx.hit_row,
             hit_se: gun.hit_se,
             blast: None,
         }
@@ -1338,6 +1343,7 @@ pub struct Missile {
     pub hit: i32,
     pub hit_low: i32,
     pub hit_hi: i32,
+    pub map_hit: Option<&'static BullethitParamSt>,
     pub delete_fx: i32,
     pub after_accel_fx: i32,
     pub hit_se: HitSe,
@@ -1400,6 +1406,7 @@ impl Missile {
             hit: gun.fx.hit,
             hit_low: gun.fx.hit_low,
             hit_hi: gun.fx.hit_hi,
+            map_hit: gun.fx.hit_row,
             delete_fx: gun.fx.delete_fx,
             after_accel_fx: gun.fx.after_accel,
             hit_se: gun.hit_se,
@@ -1470,6 +1477,7 @@ impl Missile {
                 child_fx.hit = h.data.default2.into();
                 child_fx.hit_low = h.data.dry_ac_low_damage.into();
                 child_fx.hit_hi = h.data.ac_hi_damage.into();
+                child_fx.hit_row = Some(&h.data);
             }
             if let Some(s) = find(PARAM_BULLETHITSEPARAM_BIN, arise.hit_effect_id) {
                 child_hit_se.low = s.data.dry_ac_low_damage;
@@ -1541,6 +1549,7 @@ impl Missile {
                             hit: child_fx.hit,
                             hit_low: child_fx.hit_low,
                             hit_hi: child_fx.hit_hi,
+                            map_hit: child_fx.hit_row,
                             delete_fx: child_fx.delete_fx,
                             after_accel_fx: child_fx.after_accel,
                             hit_se: child_hit_se,
@@ -1573,6 +1582,7 @@ impl Missile {
                                 hit: child_fx.hit,
                                 hit_low: child_fx.hit_low,
                                 hit_hi: child_fx.hit_hi,
+                                map_hit: child_fx.hit_row,
                                 hit_se: child_hit_se,
                                 blast: None,
                             },
@@ -3553,7 +3563,7 @@ pub fn step_projectiles(
         let prev = transform.translation;
         let next = prev + delta;
 
-        let terrain = collision.raycast_with_prop(prev, next, RayFilter::Bullet);
+        let terrain = collision.raycast_with_surface(prev, next, RayFilter::Bullet);
 
         match shot.owner {
             Owner::Player => {
@@ -3575,7 +3585,7 @@ pub fn step_projectiles(
                     }
                 }
                 if let Some((t_hit, pos, normal, t_entity)) = best_target {
-                    if terrain.is_none_or(|(t_g, _, _, _)| t_hit <= t_g) {
+                    if terrain.is_none_or(|(t_g, _, _, _, _)| t_hit <= t_g) {
                         if let Ok((_, target, mut health, _)) = targets.get_mut(t_entity) {
                             let (power, recoil) = shot.effective_damage();
                             let (res, lethal) = health.apply_hit(shot.damage_type, power, recoil);
@@ -3663,7 +3673,7 @@ pub fn step_projectiles(
                             }
                         }
                         if let Some((t_hit, pos, normal)) = best {
-                            if terrain.is_none_or(|(t_g, _, _, _)| t_hit <= t_g) {
+                            if terrain.is_none_or(|(t_g, _, _, _, _)| t_hit <= t_g) {
                                 let (power, recoil) = shot.effective_damage();
                                 let (res, lethal) =
                                     health.apply_hit(shot.damage_type, power, recoil);
@@ -3728,7 +3738,7 @@ pub fn step_projectiles(
             }
         }
 
-        if let Some((_, at, normal, prop_id)) = terrain {
+        if let Some((_, at, normal, prop_id, surface)) = terrain {
             if let Some(pid) = prop_id {
                 let (power, _) = shot.effective_damage();
                 for mut prop in &mut props {
@@ -3738,9 +3748,10 @@ pub fn step_projectiles(
                     }
                 }
             }
-            if shot.hit > 0 {
+            let ffx = map_hit_fx(shot.map_hit, surface, shot.hit);
+            if ffx > 0 {
                 commands.spawn((
-                    Sfx::new(shot.hit),
+                    Sfx::new(ffx),
                     Transform::from_translation(at)
                         .with_rotation(Quat::from_rotation_arc(Vec3::Z, normal)),
                 ));
@@ -3915,7 +3926,7 @@ pub fn step_missiles(
             .proximity_fuse_range
             .max(missile.flight.hit_radius.min(2.0));
 
-        let terrain = collision.raycast_with_prop(prev, next, RayFilter::Bullet);
+        let terrain = collision.raycast_with_surface(prev, next, RayFilter::Bullet);
 
         match missile.owner {
             Owner::Player => {
@@ -3936,7 +3947,7 @@ pub fn step_missiles(
                     }
                 }
                 if let Some((t_hit, pos, normal, t_entity)) = best_target {
-                    if terrain.is_none_or(|(t_g, _, _, _)| t_hit <= t_g) {
+                    if terrain.is_none_or(|(t_g, _, _, _, _)| t_hit <= t_g) {
                         if let Ok((_, target, mut health, _)) = targets.get_mut(t_entity) {
                             let (power, recoil) = missile.effective_damage();
                             let (res, lethal) =
@@ -4031,7 +4042,7 @@ pub fn step_missiles(
                             }
                         }
                         if let Some((t_hit, pos, normal)) = best {
-                            if terrain.is_none_or(|(t_g, _, _, _)| t_hit <= t_g) {
+                            if terrain.is_none_or(|(t_g, _, _, _, _)| t_hit <= t_g) {
                                 let (power, recoil) = missile.effective_damage();
                                 let (res, lethal) =
                                     health.apply_hit(missile.damage_type, power, recoil);
@@ -4100,7 +4111,7 @@ pub fn step_missiles(
             }
         }
 
-        if let Some((_, at, normal, prop_id)) = terrain {
+        if let Some((_, at, normal, prop_id, surface)) = terrain {
             if let Some(pid) = prop_id {
                 let (power, _) = missile.effective_damage();
                 for mut prop in &mut props {
@@ -4110,11 +4121,12 @@ pub fn step_missiles(
                     }
                 }
             }
-            let ffx = if missile.hit > 0 {
+            let fallback = if missile.hit > 0 {
                 missile.hit
             } else {
                 missile.delete_fx
             };
+            let ffx = map_hit_fx(missile.map_hit, surface, fallback);
             if ffx > 0 {
                 commands.spawn((
                     Sfx::new(ffx),
@@ -4881,6 +4893,7 @@ fn enemy_fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
         hit_hi: hit_sfx.map_or(0, |d| d.ac_hi_damage.into()),
         after_accel: row.after_accel_follow_sfx_id.into(),
         delete_fx: row.delete_sfx_id.into(),
+        hit_row: hit_sfx,
     };
     (fx, hit_se)
 }
@@ -4979,6 +4992,39 @@ fn charge_of_hit(hit_id: u32) -> i16 {
         .unwrap_or(0)
 }
 
+/// Per-surface map-hit effect from `bullethitsfxparam` (the `_2` column of each material pair).
+/// The 360 selector `0x829ee2c8` switches on the HMD material id returned by `0x82b9da38`
+/// (table `0x8371d460`) and returns the `(bullet, map)` pair; the map half is the second `lhz`.
+fn map_hit_fx(
+    row: Option<&'static BullethitParamSt>,
+    surface: GroundSurface,
+    fallback: i32,
+) -> i32 {
+    let Some(d) = row else {
+        return fallback;
+    };
+    let fx = match surface {
+        GroundSurface::Stone => d.stone2,
+        GroundSurface::Water => d.water2,
+        GroundSurface::Glass => d.glass2,
+        GroundSurface::Concrete => d.concrete2,
+        GroundSurface::Ice => d.ice2,
+        GroundSurface::Sand => d.sand2,
+        GroundSurface::Iron => d.iron2,
+        GroundSurface::Clay => d.clay2,
+        GroundSurface::Snow => d.snow2,
+        GroundSurface::Bog => d.bog2,
+        GroundSurface::BottomWater => d.bottom_water2,
+        GroundSurface::Default => d.default2,
+    };
+    let fx = i32::from(fx);
+    if fx > 0 {
+        fx
+    } else {
+        fallback
+    }
+}
+
 fn fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
     let Some(row) = find(PARAM_ACWEAPONSFXPARAM_BIN, hit_id)
         .or_else(|| find(PARAM_ACWEAPONSFXPARAM_BIN, 1))
@@ -5006,6 +5052,7 @@ fn fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
         hit_hi: hit_sfx.map_or(0, |d| d.ac_hi_damage.into()),
         after_accel: row.after_accel_follow_sfx_id.into(),
         delete_fx: row.delete_sfx_id.into(),
+        hit_row: hit_sfx,
     };
     (fx, hit_se)
 }
@@ -6941,6 +6988,35 @@ mod tests {
             !g.sniper && !g.stance,
             "the starter rifle uses the gun kick, not the ready stance"
         );
+    }
+
+    #[test]
+    fn map_hit_fx_uses_map_column_per_surface() {
+        // 360 `0x829ee2c8`: switch on HMD material id (`0x82b9da38`, table `0x8371d460`)
+        // returns the row's `(bullet, map)` pair; the map half is the second `lhz`
+        // (`stone2` +0x02, `water2` +0x06, ... `bog2` +0x46).
+        let row = find(PARAM_BULLETHITSFXPARAM_BIN, 1).unwrap();
+        let d = &row.data;
+        let cases = [
+            (GroundSurface::Stone, d.stone2),
+            (GroundSurface::Water, d.water2),
+            (GroundSurface::Glass, d.glass2),
+            (GroundSurface::Concrete, d.concrete2),
+            (GroundSurface::Ice, d.ice2),
+            (GroundSurface::Sand, d.sand2),
+            (GroundSurface::Iron, d.iron2),
+            (GroundSurface::Clay, d.clay2),
+            (GroundSurface::Snow, d.snow2),
+            (GroundSurface::Bog, d.bog2),
+            (GroundSurface::BottomWater, d.bottom_water2),
+            (GroundSurface::Default, d.default2),
+        ];
+        for (surface, expected) in cases {
+            let want = i32::from(expected);
+            let want = if want > 0 { want } else { 777 };
+            assert_eq!(map_hit_fx(Some(d), surface, 777), want, "{surface:?}");
+        }
+        assert_eq!(map_hit_fx(None, GroundSurface::Stone, 777), 777);
     }
 
     #[test]
