@@ -1327,6 +1327,26 @@ pub fn acsis_camera_pose(
     }
 }
 
+/// Clamps the garage camera look-at point's horizontal radius to
+/// `CustomGarageSt::camera_look_at_move_dist` (`param/customgarage.bin` +0x18, 360 getter
+/// `0x8249c338` + `0x8249c530`). The 360 studio camera integrates the look-at XZ offset and
+/// normalises the radius back to this limit at `0x825d0d68`..`0x825d0dc0`; a row value <= 0
+/// falls back to the retail default of `10.0` m (`0x82008994`).
+pub fn clamp_garage_look_at(focus: Vec3, move_dist: i16) -> Vec3 {
+    let max = if move_dist > 0 {
+        f32::from(move_dist)
+    } else {
+        10.0
+    };
+    let len = focus.x.hypot(focus.z);
+    if len > max && len > f32::EPSILON {
+        let s = max / len;
+        Vec3::new(focus.x * s, focus.y, focus.z * s)
+    } else {
+        focus
+    }
+}
+
 /// Modal editor for a user-made COM voice pack (`custom_voices.json`): a name plus one audio
 /// file per `EDITOR_EVENTS` callout. Opened from Options > Sound > ADD CUSTOM COM VOICE.
 pub struct ComVoiceEditor {
@@ -2290,7 +2310,7 @@ pub fn update_camera(
         state.cam_pitch.sin(),
         state.cam_yaw.cos() * state.cam_pitch.cos(),
     ) * state.cam_dist;
-    let focus = state.cam_focus;
+    let focus = clamp_garage_look_at(state.cam_focus, ws_row.camera_look_at_move_dist);
     let mut eye = focus + offset;
     if eye.y < min_y {
         eye.y = min_y;
@@ -11869,6 +11889,26 @@ mod tests {
         assert!(
             rear.yaw.cos() < 0.0,
             "OveredWeapon should look from -Z at rear of AC"
+        );
+    }
+
+    #[test]
+    fn garage_look_at_move_dist_clamps_focus_radius() {
+        // `param/customgarage.bin` +0x18 (`CustomGarageSt::camera_look_at_move_dist`) is read by
+        // 0x8249c530 (`0x8249c338` row-by-id + `lhz 0x18`), stored at runtime +0xf4 by
+        // 0x825d0728, and clamps the look-at XZ radius in 0x825d0be8 (0x825d0d68..0x825d0dc0).
+        // A row value <= 0 uses the retail 10.0 m default (`0x82008994`).
+        let clamped = clamp_garage_look_at(Vec3::new(6.0, 3.0, 8.0), 5);
+        assert!((clamped.x - 3.0).abs() < 1e-5, "x {}", clamped.x);
+        assert!((clamped.z - 4.0).abs() < 1e-5, "z {}", clamped.z);
+        assert_eq!(clamped.y, 3.0, "height must not change");
+
+        let inside = Vec3::new(1.0, 2.0, 1.0);
+        assert_eq!(clamp_garage_look_at(inside, 5), inside);
+        assert_eq!(
+            clamp_garage_look_at(Vec3::new(12.0, 1.0, 0.0), 0),
+            Vec3::new(10.0, 1.0, 0.0),
+            "non-positive row value falls back to 10 m"
         );
     }
 
