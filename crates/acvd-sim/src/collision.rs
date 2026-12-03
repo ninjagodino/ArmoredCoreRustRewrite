@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use acvd_data::find;
 use acvd_data::generated::ac_unit::PARAM_ACOBJECTPARAM_BIN;
+use acvd_data::generated::bullet::BullethitParamSt;
 use acvd_formats::vfs::{self, Disc};
 use acvd_formats::{hmd, msb};
 use anyhow::Result;
@@ -70,6 +71,10 @@ pub enum GroundSurface {
     Bog,
     BottomWater,
     Glass,
+    /// `building` HMD material (`0x8371d460` id 13) — map buildings and destructible props.
+    Building,
+    /// `spark` HMD material (`0x8371d460` id 15) — electrified floors/rails.
+    Spark,
     #[default]
     Default,
 }
@@ -101,6 +106,10 @@ impl GroundSurface {
             Self::Iron
         } else if lower.contains("glass") {
             Self::Glass
+        } else if lower.contains("building") {
+            Self::Building
+        } else if lower.contains("spark") {
+            Self::Spark
         } else {
             Self::Default
         }
@@ -120,8 +129,142 @@ impl GroundSurface {
             Self::Bog => row.bog,
             Self::BottomWater => row.bottom_water,
             Self::Glass => row.glass,
-            Self::Default => row.default,
+            // `0x829ee1d0` maps material ids 13 (building) and 15 (spark) to the `default`
+            // column at `+0x16` (`0x829ee2ac`).
+            Self::Building | Self::Spark | Self::Default => row.default,
         })
+    }
+}
+
+/// HMD material id from the material table (`0x8371d460`); the ids are returned by
+/// `HmdMaterial_id` `0x82b9da38` (`lwz entry+0x4`) and switched by
+/// `BullethitParam_surfacePair` `0x829ee2c8` (jump table `0x829ee304`) to pick the
+/// `BullethitParamSt` `(弾 bullet, マップ map)` i16 pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HmdMaterial {
+    /// Id 0: stone.
+    Stone,
+    /// Id 1: water / ashore.
+    Water,
+    /// Id 2: glass.
+    Glass,
+    /// Id 3: concrete.
+    Concrete,
+    /// Id 4: ice.
+    Ice,
+    /// Id 5: sand.
+    Sand,
+    /// Id 6: iron.
+    Iron,
+    /// Id 7: shield small hit (`shield_low_damage`). Reserved table slot 9.
+    ShieldLow,
+    /// Id 8: clay.
+    Clay,
+    /// Id 9: snow.
+    Snow,
+    /// Id 10: AC in water (`wet_ac_low_damage`). Reserved table slot 12.
+    AcWet,
+    /// Id 11: AC body (`dry_ac_low_damage`). Reserved table slot 13.
+    AcDry,
+    /// Id 12: `virtual` — AC hit spheres / weak point (`ac_hi_damage`).
+    AcHi,
+    /// Id 13: building (`building`).
+    Building,
+    /// Id 14: shield large hit (`shield_hi_damage`). Reserved table slot 16.
+    ShieldHigh,
+    /// Id 15: spark / electric floor (`spark`).
+    Spark,
+    /// Id 16: bottom water.
+    BottomWater,
+    /// Id 17: bog.
+    Bog,
+    /// Ids 18+ (`camera`, `enehit`, `dmgfloor`, `plyerhit`, `ackickrhit`): default pair.
+    #[default]
+    Default,
+}
+
+impl HmdMaterial {
+    /// Maps a material id (`0x8371d460` entry `+0x4`) to its bullet-hit column.
+    pub const fn from_id(id: u32) -> Self {
+        match id {
+            0 => Self::Stone,
+            1 => Self::Water,
+            2 => Self::Glass,
+            3 => Self::Concrete,
+            4 => Self::Ice,
+            5 => Self::Sand,
+            6 => Self::Iron,
+            7 => Self::ShieldLow,
+            8 => Self::Clay,
+            9 => Self::Snow,
+            10 => Self::AcWet,
+            11 => Self::AcDry,
+            12 => Self::AcHi,
+            13 => Self::Building,
+            14 => Self::ShieldHigh,
+            15 => Self::Spark,
+            16 => Self::BottomWater,
+            17 => Self::Bog,
+            _ => Self::Default,
+        }
+    }
+
+    /// Ground-surface half of [`Self::from_id`] (`0x829ee1d0`).
+    pub const fn from_ground_surface(surface: GroundSurface) -> Self {
+        match surface {
+            GroundSurface::Stone => Self::Stone,
+            GroundSurface::Water => Self::Water,
+            GroundSurface::Glass => Self::Glass,
+            GroundSurface::Concrete => Self::Concrete,
+            GroundSurface::Ice => Self::Ice,
+            GroundSurface::Sand => Self::Sand,
+            GroundSurface::Iron => Self::Iron,
+            GroundSurface::Clay => Self::Clay,
+            GroundSurface::Snow => Self::Snow,
+            GroundSurface::BottomWater => Self::BottomWater,
+            GroundSurface::Bog => Self::Bog,
+            GroundSurface::Building => Self::Building,
+            GroundSurface::Spark => Self::Spark,
+            GroundSurface::Default => Self::Default,
+        }
+    }
+
+    /// The `(弾 bullet, マップ map)` pair `0x829ee2c8` returns for this material: the first
+    /// `lhz` at `row+off` feeds target hits (`0x8298a4f8` -> `0x82b88a78` FFX spawn /
+    /// `0x82b47758` cue format), the second at `row+off+2` feeds map hits
+    /// (`0x82992950` -> `0x82992f48` / `0x82993000`).
+    pub fn pair(self, row: &BullethitParamSt) -> (i16, i16) {
+        match self {
+            Self::Stone => (row.stone, row.stone2),
+            Self::Water => (row.water, row.water2),
+            Self::Glass => (row.glass, row.glass2),
+            Self::Concrete => (row.concrete, row.concrete2),
+            Self::Ice => (row.ice, row.ice2),
+            Self::Sand => (row.sand, row.sand2),
+            Self::Iron => (row.iron, row.iron2),
+            Self::ShieldLow => (row.shield_low_damage, row.shield_low_damage2),
+            Self::Clay => (row.clay, row.clay2),
+            Self::Snow => (row.snow, row.snow2),
+            Self::AcWet => (row.wet_ac_low_damage, row.wet_ac_low_damage2),
+            Self::AcDry => (row.dry_ac_low_damage, row.dry_ac_low_damage2),
+            Self::AcHi => (row.ac_hi_damage, row.ac_hi_damage2),
+            Self::Building => (row.building, row.building2),
+            Self::ShieldHigh => (row.shield_hi_damage, row.shield_hi_damage2),
+            Self::Spark => (row.spark, row.spark2),
+            Self::BottomWater => (row.bottom_water, row.bottom_water2),
+            Self::Bog => (row.bog, row.bog2),
+            Self::Default => (row.default, row.default2),
+        }
+    }
+
+    /// Bullet half `(弾)` as an FFX id.
+    pub fn bullet_fx(self, row: &BullethitParamSt) -> i32 {
+        i32::from(self.pair(row).0)
+    }
+
+    /// Map half `(マップ)` as an FFX id.
+    pub fn map_fx(self, row: &BullethitParamSt) -> i32 {
+        i32::from(self.pair(row).1)
     }
 }
 
@@ -1607,6 +1750,11 @@ mod tests {
         assert_eq!(GroundSurface::from_material("bog"), GroundSurface::Bog);
         assert_eq!(GroundSurface::from_material("glass"), GroundSurface::Glass);
         assert_eq!(
+            GroundSurface::from_material("building"),
+            GroundSurface::Building
+        );
+        assert_eq!(GroundSurface::from_material("spark"), GroundSurface::Spark);
+        assert_eq!(
             GroundSurface::from_material("virtual"),
             GroundSurface::Default
         );
@@ -1622,6 +1770,15 @@ mod tests {
         assert_eq!(GroundSurface::Iron.sfx_id(&walk.data), 1410);
         assert_eq!(GroundSurface::Snow.sfx_id(&walk.data), 1413);
         assert_eq!(GroundSurface::Ice.sfx_id(&walk.data), 1401);
+        // 0x829ee1d0 sends material ids 13 (building) and 15 (spark) to `default` (+0x16).
+        assert_eq!(
+            GroundSurface::Building.sfx_id(&walk.data),
+            i32::from(walk.data.default)
+        );
+        assert_eq!(
+            GroundSurface::Spark.sfx_id(&walk.data),
+            i32::from(walk.data.default)
+        );
 
         let mut sand_tri = Hit::solid(
             Vec3::new(-10.0, 2.0, -10.0),
@@ -1635,5 +1792,89 @@ mod tests {
             .expect("sand floor hit");
         assert!((y - 2.0).abs() < 1e-4);
         assert_eq!(surf, GroundSurface::Sand);
+    }
+
+    #[test]
+    fn hmd_material_ids_follow_the_360_material_table_switch() {
+        // `0x8371d460` entries return their id at `+0x4` via `HmdMaterial_id` `0x82b9da38`;
+        // `BullethitParam_surfacePair` `0x829ee2c8` switches on it (jump table `0x829ee304`).
+        let ids = [
+            (0x00, HmdMaterial::Stone),
+            (0x01, HmdMaterial::Water),
+            (0x02, HmdMaterial::Glass),
+            (0x03, HmdMaterial::Concrete),
+            (0x04, HmdMaterial::Ice),
+            (0x05, HmdMaterial::Sand),
+            (0x06, HmdMaterial::Iron),
+            (0x07, HmdMaterial::ShieldLow),
+            (0x08, HmdMaterial::Clay),
+            (0x09, HmdMaterial::Snow),
+            (0x0a, HmdMaterial::AcWet),
+            (0x0b, HmdMaterial::AcDry),
+            (0x0c, HmdMaterial::AcHi),
+            (0x0d, HmdMaterial::Building),
+            (0x0e, HmdMaterial::ShieldHigh),
+            (0x0f, HmdMaterial::Spark),
+            (0x10, HmdMaterial::BottomWater),
+            (0x11, HmdMaterial::Bog),
+            (0x12, HmdMaterial::Default),
+            (0x13, HmdMaterial::Default),
+            (0x17, HmdMaterial::Default),
+        ];
+        for (id, want) in ids {
+            assert_eq!(HmdMaterial::from_id(id), want, "material id {id:#x}");
+        }
+    }
+
+    #[test]
+    fn bullethit_param_pair_reads_bullet_and_map_columns() {
+        use acvd_data::generated::bullet::{
+            PARAM_BULLETHITSEPARAM_BIN, PARAM_BULLETHITSFXPARAM_BIN,
+        };
+
+        // `0x829ee2c8` returns `(lhz row+off, lhz row+off+2)` packed into r3. Caller
+        // `0x8298a4f8` uses the first (bullet) half; `0x82992950` keeps both halves and
+        // `0x829930d0` uses the second (map) half.
+        let fx = find(PARAM_BULLETHITSFXPARAM_BIN, 1).expect("bullethitsfxparam row 1");
+        let d = &fx.data;
+        let cases = [
+            (
+                HmdMaterial::ShieldLow,
+                d.shield_low_damage,
+                d.shield_low_damage2,
+            ),
+            (
+                HmdMaterial::AcWet,
+                d.wet_ac_low_damage,
+                d.wet_ac_low_damage2,
+            ),
+            (
+                HmdMaterial::AcDry,
+                d.dry_ac_low_damage,
+                d.dry_ac_low_damage2,
+            ),
+            (HmdMaterial::AcHi, d.ac_hi_damage, d.ac_hi_damage2),
+            (HmdMaterial::Building, d.building, d.building2),
+            (
+                HmdMaterial::ShieldHigh,
+                d.shield_hi_damage,
+                d.shield_hi_damage2,
+            ),
+            (HmdMaterial::Spark, d.spark, d.spark2),
+        ];
+        for (material, bullet, map) in cases {
+            assert_eq!(material.pair(d), (bullet, map), "{material:?}");
+        }
+
+        // `0x829c1448` loads bullethitseparam (resource id 0x17) with the same columns as
+        // sound cue ids; `0x82b47758` formats the `w%08d` cue.
+        let se = find(PARAM_BULLETHITSEPARAM_BIN, 1).expect("bullethitseparam row 1");
+        let s = &se.data;
+        assert_eq!(
+            HmdMaterial::ShieldLow.pair(s),
+            (s.shield_low_damage, s.shield_low_damage2)
+        );
+        assert_eq!(HmdMaterial::Building.pair(s), (s.building, s.building2));
+        assert_eq!(HmdMaterial::Spark.pair(s), (s.spark, s.spark2));
     }
 }

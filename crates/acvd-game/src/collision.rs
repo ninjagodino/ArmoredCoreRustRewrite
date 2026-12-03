@@ -12,7 +12,7 @@ use anyhow::Result;
 use bevy::prelude::Resource;
 
 pub use acvd_sim::collision::Collision as SimCollision;
-pub use acvd_sim::collision::{GroundSurface, Hit, Layer, Plane, RayFilter, RAY_HALF};
+pub use acvd_sim::collision::{GroundSurface, Hit, HmdMaterial, Layer, Plane, RayFilter, RAY_HALF};
 
 /// Bevy wrapper around the pure simulation collision world.
 #[derive(Resource, Default)]

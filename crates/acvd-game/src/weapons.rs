@@ -50,7 +50,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use crate::assemble::Placement;
-use crate::collision::{Collision, GroundSurface, RayFilter, RAY_HALF};
+use crate::collision::{Collision, GroundSurface, HmdMaterial, RayFilter, RAY_HALF};
 use crate::control::{BladeLaunch, BladePhase, Held, Pilot, Piloting, ReadyCamera};
 use crate::damage::{self, DamageType, PlayerHealth, SpeedWeightScale};
 use crate::hud::Status;
@@ -978,6 +978,9 @@ pub struct Fx {
 pub struct HitSe {
     pub low: i16,
     pub hi: i16,
+    /// Full row for the per-material `(弾, マップ)` pair (`0x829ee2c8`); `None` keeps the
+    /// legacy low/high selection.
+    pub row: Option<&'static BullethitParamSt>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1215,8 +1218,6 @@ pub struct Projectile {
     stall_frames: f32,
     life: f32,
     hit: i32,
-    hit_low: i32,
-    hit_hi: i32,
     map_hit: Option<&'static BullethitParamSt>,
     hit_se: HitSe,
     pub blast: Option<ImpactBlast>,
@@ -1243,8 +1244,6 @@ impl Projectile {
             stall_frames: 0.0,
             life: MAX_LIFE,
             hit: gun.fx.hit,
-            hit_low: gun.fx.hit_low,
-            hit_hi: gun.fx.hit_hi,
             map_hit: gun.fx.hit_row,
             hit_se: gun.hit_se,
             blast: None,
@@ -1341,8 +1340,6 @@ pub struct Missile {
     pub life: f32,
     pub bullet_fx: i32,
     pub hit: i32,
-    pub hit_low: i32,
-    pub hit_hi: i32,
     pub map_hit: Option<&'static BullethitParamSt>,
     pub delete_fx: i32,
     pub after_accel_fx: i32,
@@ -1404,8 +1401,6 @@ impl Missile {
             life: max_life,
             bullet_fx: gun.fx.bullet,
             hit: gun.fx.hit,
-            hit_low: gun.fx.hit_low,
-            hit_hi: gun.fx.hit_hi,
             map_hit: gun.fx.hit_row,
             delete_fx: gun.fx.delete_fx,
             after_accel_fx: gun.fx.after_accel,
@@ -1482,6 +1477,7 @@ impl Missile {
             if let Some(s) = find(PARAM_BULLETHITSEPARAM_BIN, arise.hit_effect_id) {
                 child_hit_se.low = s.data.dry_ac_low_damage;
                 child_hit_se.hi = s.data.ac_hi_damage;
+                child_hit_se.row = Some(&s.data);
             }
         }
         let (damage_type, damage_power, damage_recoil) = if arise.damage_power > 0.0 {
@@ -1547,8 +1543,6 @@ impl Missile {
                             life: max_life,
                             bullet_fx: child_fx.bullet,
                             hit: child_fx.hit,
-                            hit_low: child_fx.hit_low,
-                            hit_hi: child_fx.hit_hi,
                             map_hit: child_fx.hit_row,
                             delete_fx: child_fx.delete_fx,
                             after_accel_fx: child_fx.after_accel,
@@ -1580,8 +1574,6 @@ impl Missile {
                                 stall_frames: 0.0,
                                 life: MAX_LIFE,
                                 hit: child_fx.hit,
-                                hit_low: child_fx.hit_low,
-                                hit_hi: child_fx.hit_hi,
                                 map_hit: child_fx.hit_row,
                                 hit_se: child_hit_se,
                                 blast: None,
@@ -3590,17 +3582,8 @@ pub fn step_projectiles(
                             let (power, recoil) = shot.effective_damage();
                             let (res, lethal) = health.apply_hit(shot.damage_type, power, recoil);
                             health.record_hit_from(prev);
-                            let ffx = if res.effective {
-                                if shot.hit_hi > 0 {
-                                    shot.hit_hi
-                                } else {
-                                    shot.hit
-                                }
-                            } else if shot.hit_low > 0 {
-                                shot.hit_low
-                            } else {
-                                shot.hit
-                            };
+                            let material = target_hit_material(res.effective);
+                            let ffx = target_hit_fx(shot.map_hit, material, shot.hit);
                             if ffx > 0 {
                                 let rot = Quat::from_rotation_arc(Vec3::Z, normal);
                                 commands.spawn((
@@ -3608,11 +3591,7 @@ pub fn step_projectiles(
                                     Transform::from_translation(pos).with_rotation(rot),
                                 ));
                             }
-                            let se = if res.effective {
-                                shot.hit_se.hi
-                            } else {
-                                shot.hit_se.low
-                            };
+                            let se = target_hit_se(shot.hit_se, material, res.effective);
                             if se > 0 {
                                 sound::cue_at(
                                     &mut commands,
@@ -3680,17 +3659,8 @@ pub fn step_projectiles(
                                 if let Some(s) = status.as_deref_mut() {
                                     s.ap = health.ap_u32();
                                 }
-                                let ffx = if res.effective {
-                                    if shot.hit_hi > 0 {
-                                        shot.hit_hi
-                                    } else {
-                                        shot.hit
-                                    }
-                                } else if shot.hit_low > 0 {
-                                    shot.hit_low
-                                } else {
-                                    shot.hit
-                                };
+                                let material = target_hit_material(res.effective);
+                                let ffx = target_hit_fx(shot.map_hit, material, shot.hit);
                                 if ffx > 0 {
                                     let rot = Quat::from_rotation_arc(Vec3::Z, normal);
                                     commands.spawn((
@@ -3698,11 +3668,7 @@ pub fn step_projectiles(
                                         Transform::from_translation(pos).with_rotation(rot),
                                     ));
                                 }
-                                let se = if res.effective {
-                                    shot.hit_se.hi
-                                } else {
-                                    shot.hit_se.low
-                                };
+                                let se = target_hit_se(shot.hit_se, material, res.effective);
                                 if se > 0 {
                                     sound::cue_at(
                                         &mut commands,
@@ -3756,12 +3722,13 @@ pub fn step_projectiles(
                         .with_rotation(Quat::from_rotation_arc(Vec3::Z, normal)),
                 ));
             }
-            if shot.hit_se.low > 0 {
+            let se = map_hit_se(shot.hit_se, surface);
+            if se > 0 {
                 sound::cue_at(
                     &mut commands,
                     &mut speaker.cues,
                     &mut speaker.sources,
-                    &format!("w{:08}", shot.hit_se.low),
+                    &format!("w{:08}", se),
                     at,
                 );
             }
@@ -3953,21 +3920,13 @@ pub fn step_missiles(
                             let (res, lethal) =
                                 health.apply_hit(missile.damage_type, power, recoil);
                             health.record_hit_from(prev);
-                            let ffx = if res.effective {
-                                if missile.hit_hi > 0 {
-                                    missile.hit_hi
-                                } else if missile.hit > 0 {
-                                    missile.hit
-                                } else {
-                                    missile.delete_fx
-                                }
-                            } else if missile.hit_low > 0 {
-                                missile.hit_low
-                            } else if missile.hit > 0 {
+                            let material = target_hit_material(res.effective);
+                            let fallback = if missile.hit > 0 {
                                 missile.hit
                             } else {
                                 missile.delete_fx
                             };
+                            let ffx = target_hit_fx(missile.map_hit, material, fallback);
                             if ffx > 0 {
                                 let rot = Quat::from_rotation_arc(Vec3::Z, normal);
                                 commands.spawn((
@@ -3975,11 +3934,7 @@ pub fn step_missiles(
                                     Transform::from_translation(pos).with_rotation(rot),
                                 ));
                             }
-                            let se = if res.effective {
-                                missile.hit_se.hi
-                            } else {
-                                missile.hit_se.low
-                            };
+                            let se = target_hit_se(missile.hit_se, material, res.effective);
                             if se > 0 {
                                 sound::cue_at(
                                     &mut commands,
@@ -4049,21 +4004,13 @@ pub fn step_missiles(
                                 if let Some(s) = status.as_deref_mut() {
                                     s.ap = health.ap_u32();
                                 }
-                                let ffx = if res.effective {
-                                    if missile.hit_hi > 0 {
-                                        missile.hit_hi
-                                    } else if missile.hit > 0 {
-                                        missile.hit
-                                    } else {
-                                        missile.delete_fx
-                                    }
-                                } else if missile.hit_low > 0 {
-                                    missile.hit_low
-                                } else if missile.hit > 0 {
+                                let material = target_hit_material(res.effective);
+                                let fallback = if missile.hit > 0 {
                                     missile.hit
                                 } else {
                                     missile.delete_fx
                                 };
+                                let ffx = target_hit_fx(missile.map_hit, material, fallback);
                                 if ffx > 0 {
                                     let rot = Quat::from_rotation_arc(Vec3::Z, normal);
                                     commands.spawn((
@@ -4071,11 +4018,7 @@ pub fn step_missiles(
                                         Transform::from_translation(pos).with_rotation(rot),
                                     ));
                                 }
-                                let se = if res.effective {
-                                    missile.hit_se.hi
-                                } else {
-                                    missile.hit_se.low
-                                };
+                                let se = target_hit_se(missile.hit_se, material, res.effective);
                                 if se > 0 {
                                     sound::cue_at(
                                         &mut commands,
@@ -4134,12 +4077,13 @@ pub fn step_missiles(
                         .with_rotation(Quat::from_rotation_arc(Vec3::Z, normal)),
                 ));
             }
-            if missile.hit_se.low > 0 {
+            let se = map_hit_se(missile.hit_se, surface);
+            if se > 0 {
                 sound::cue_at(
                     &mut commands,
                     &mut speaker.cues,
                     &mut speaker.sources,
-                    &format!("w{:08}", missile.hit_se.low),
+                    &format!("w{:08}", se),
                     at,
                 );
             }
@@ -4882,6 +4826,7 @@ fn enemy_fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
         .map(|r| HitSe {
             low: r.data.dry_ac_low_damage,
             hi: r.data.ac_hi_damage,
+            row: Some(&r.data),
         })
         .unwrap_or_default();
     let fx = Fx {
@@ -5003,25 +4948,61 @@ fn map_hit_fx(
     let Some(d) = row else {
         return fallback;
     };
-    let fx = match surface {
-        GroundSurface::Stone => d.stone2,
-        GroundSurface::Water => d.water2,
-        GroundSurface::Glass => d.glass2,
-        GroundSurface::Concrete => d.concrete2,
-        GroundSurface::Ice => d.ice2,
-        GroundSurface::Sand => d.sand2,
-        GroundSurface::Iron => d.iron2,
-        GroundSurface::Clay => d.clay2,
-        GroundSurface::Snow => d.snow2,
-        GroundSurface::Bog => d.bog2,
-        GroundSurface::BottomWater => d.bottom_water2,
-        GroundSurface::Default => d.default2,
-    };
-    let fx = i32::from(fx);
+    let fx = HmdMaterial::from_ground_surface(surface).map_fx(d);
     if fx > 0 {
         fx
     } else {
         fallback
+    }
+}
+
+/// Target-hit effect from `bullethitsfxparam` (the `弾` column of the material pair): the 360
+/// stores it from `0x8298a4f8` and spawns it through `0x82b88a78`.
+fn target_hit_fx(
+    row: Option<&'static BullethitParamSt>,
+    material: HmdMaterial,
+    fallback: i32,
+) -> i32 {
+    let Some(d) = row else {
+        return fallback;
+    };
+    let fx = material.bullet_fx(d);
+    if fx > 0 {
+        fx
+    } else {
+        fallback
+    }
+}
+
+/// The `(弾)` half of the `bullethitseparam` row for the hit material (`0x829ee2c8` ->
+/// `0x8298a4f8`); used for `w%08d` cues.
+fn target_hit_se(se: HitSe, material: HmdMaterial, effective: bool) -> i16 {
+    if let Some(row) = se.row {
+        material.pair(row).0
+    } else if effective {
+        se.hi
+    } else {
+        se.low
+    }
+}
+
+/// Map-hit cue from the `(マップ)` half of the surface pair (`0x82992950` -> `0x82992f48`);
+/// falls back to the legacy `dry_ac` cue when the row is missing.
+fn map_hit_se(se: HitSe, surface: GroundSurface) -> i16 {
+    se.row.map_or(se.low, |row| {
+        HmdMaterial::from_ground_surface(surface).pair(row).1
+    })
+}
+
+/// Hit material for the rewrite's target hit spheres: the 360's `virtual` material (`0x8371d460`
+/// id 12) carries `ac_hi_damage`, the AC surface (id 11) `dry_ac_low_damage`. The rewrite keys
+/// its existing effective/ricochet split to those two columns; shields (`7`/`14`) and the
+/// water AC surface (`10`) are selected by the same switch once those hitboxes exist.
+fn target_hit_material(effective: bool) -> HmdMaterial {
+    if effective {
+        HmdMaterial::AcHi
+    } else {
+        HmdMaterial::AcDry
     }
 }
 
@@ -5041,6 +5022,7 @@ fn fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
         .map(|r| HitSe {
             low: r.data.dry_ac_low_damage,
             hi: r.data.ac_hi_damage,
+            row: Some(&r.data),
         })
         .unwrap_or_default();
     let fx = Fx {
@@ -7009,6 +6991,8 @@ mod tests {
             (GroundSurface::Snow, d.snow2),
             (GroundSurface::Bog, d.bog2),
             (GroundSurface::BottomWater, d.bottom_water2),
+            (GroundSurface::Building, d.building2),
+            (GroundSurface::Spark, d.spark2),
             (GroundSurface::Default, d.default2),
         ];
         for (surface, expected) in cases {
@@ -7017,6 +7001,57 @@ mod tests {
             assert_eq!(map_hit_fx(Some(d), surface, 777), want, "{surface:?}");
         }
         assert_eq!(map_hit_fx(None, GroundSurface::Stone, 777), 777);
+    }
+
+    #[test]
+    fn target_hit_fx_and_se_use_the_bullet_pair_column() {
+        // `0x829ee2c8` returns the `(弾, マップ)` pair; target hits use the first half through
+        // `0x8298a4f8` (FX `0x82b88a78`, cue `0x82b47758`). The rewrite maps its effective/
+        // ricochet split to the `virtual` (id 12, `ac_hi_damage`) and AC body (id 11,
+        // `dry_ac_low_damage`) materials.
+        let fx = find(PARAM_BULLETHITSFXPARAM_BIN, 1).unwrap();
+        let d = &fx.data;
+        assert_eq!(
+            target_hit_fx(Some(d), HmdMaterial::AcDry, 777),
+            i32::from(d.dry_ac_low_damage)
+        );
+        assert_eq!(
+            target_hit_fx(Some(d), HmdMaterial::AcHi, 777),
+            i32::from(d.ac_hi_damage)
+        );
+        let wet = i32::from(d.wet_ac_low_damage);
+        assert_eq!(
+            target_hit_fx(Some(d), HmdMaterial::AcWet, 777),
+            if wet > 0 { wet } else { 777 }
+        );
+        assert_eq!(target_hit_fx(None, HmdMaterial::AcDry, 777), 777);
+
+        let se = find(PARAM_BULLETHITSEPARAM_BIN, 1).unwrap();
+        let s = &se.data;
+        let row = HitSe {
+            low: s.dry_ac_low_damage,
+            hi: s.ac_hi_damage,
+            row: Some(s),
+        };
+        assert_eq!(
+            target_hit_se(row, HmdMaterial::AcDry, true),
+            s.dry_ac_low_damage
+        );
+        assert_eq!(target_hit_se(row, HmdMaterial::AcHi, false), s.ac_hi_damage);
+        assert_eq!(
+            target_hit_se(
+                HitSe {
+                    low: 7,
+                    hi: 8,
+                    row: None
+                },
+                HmdMaterial::AcHi,
+                true
+            ),
+            8
+        );
+        assert_eq!(map_hit_se(row, GroundSurface::Building), s.building2);
+        assert_eq!(map_hit_se(row, GroundSurface::Spark), s.spark2);
     }
 
     #[test]

@@ -353,3 +353,6 @@
 0x829518a8,EnemyWeapon_polyIdOffset,"Returns WeaponPolyID + caller index for muzzle/model selection.",x360dis 0x829518a8
 0x829588f0,EnemyWeapon_polyIdSlot,"Returns the slot's WeaponPolyID.",x360dis 0x829588f0
 0x82958918,EnemyWeapon_meshId,"Poly selection: count>0 -> poly_id+count, else poly_id+index+1.",x360dis 0x82958918
+0x8298a4f8,BullethitParam_pairIds,"Loads the bullethitsfxparam (0x14) and bullethitseparam (0x17) rows for a hit id, then stores the bullet-half ids returned by 0x829ee2c8 for the hit material into the caller's two outputs.","x360dis 0x8298a4f8: calls 0x829c1438/0x829c1448 and 0x829ee2c8 twice; lhz 0x50(r1) -> stw 0(r29),4(r29)"
+0x8298a5f0,BulletHit_spawnFxSe,"Bullet impact presentation: builds and spawns the FFX id via 0x82b88780/0x82b88d08/0x82b88a78 and plays the SE cue via 0x82b46120/0x82b47758/0x82c4cb50 for the selected material.","x360dis 0x8298a5f0: cmpwi r28>0 FX block; 0x82b88a78 r5=FX id; SE 0x82b47758 r5=SE id"
+0x82992950,BullethitParam_pairIdsBoth,"Returns both halves of the material pair: bullet ids in the r4 out array and map ids in the r5 out array (fx row 0x14, se row 0x17).","x360dis 0x82992950: two 0x829ee2c8 calls; lhz 0x50/0x52/0x54/0x56 -> stw 0(r29)/4(r29)/0(r28)/4(r28)"
