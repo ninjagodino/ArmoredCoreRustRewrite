@@ -18,6 +18,7 @@ replace the older "user at the controls" runs; ask the user only for states no r
 ## Open
 
 - **PARAM coverage — localized orphan review**: `AcProfileInfo` (`lang/jp/param/acprofileinfo.bin`), `AcTextInfo` (`lang/jp/param/actextinfo.bin`), and `MissionInfo` (`lang/jp/param/missioninfo.bin` + `trial_missioninfo.bin`) are the only 0-hit tables left in the automated sweep (29 `UNWIRED` fields). They are `lang/*` tables, so prove the localization loader path on the 360 (or the exact reason they are dead) before adding ignore rows; the four paramlist XMLs, regulation binders, Lua, and fixed `ACV2.pe` strings do not enumerate the `lang/$(Lang)/param` loader.
+- **PARAM coverage sweep (arms/legs/core)**: batch 1 closed all 30 `GrowPartsArmunitParamSt` fields as the World Mode server parts-growth envelope (see Done); `arms/legs/core` moved 114 -> 84 unwired. Next `--next arms/legs/core` batch is `GrowPartsPatternParamSt` (same grow system; pattern row getter `0x82330e08` feeds `0x82341328`/`0x82341180`), then the real `AcPart` stat structs.
 
 Rough priority order; reorder freely.
 
