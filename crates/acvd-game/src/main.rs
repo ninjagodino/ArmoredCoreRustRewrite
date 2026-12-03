@@ -952,8 +952,11 @@ fn main() {
                 weapons::step_projectiles
                     .run_if(in_active_sortie)
                     .run_if(net::solo_play),
-                weapons::step_missiles
-                    .run_if(in_active_sortie)
+                (
+                    weapons::step_missiles.run_if(in_active_sortie),
+                    weapons::step_glue.run_if(in_active_sortie),
+                )
+                    .chain()
                     .run_if(net::solo_play),
                 weapons::tick_player_health
                     .run_if(in_active_sortie)

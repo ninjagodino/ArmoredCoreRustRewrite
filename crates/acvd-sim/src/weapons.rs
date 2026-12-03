@@ -13,9 +13,10 @@
 use acvd_data::generated::ac_unit::AcAssemblyDesignSt;
 use acvd_data::generated::ai::AiacWeaponChipParameter;
 use acvd_data::generated::bullet::{
-    BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN, BULLET_BULLETENERGY_BIN,
-    BULLET_BULLETEXPLOSION_BIN, BULLET_BULLETMISSILE_BIN, BULLET_BULLETRIGID_BIN,
-    BULLET_BULLETSTATUSERROR_BIN, PARAM_BULLETHITSEPARAM_BIN, PARAM_BULLETHITSFXPARAM_BIN,
+    BulletGlueSt, BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN, BULLET_BULLETENERGY_BIN,
+    BULLET_BULLETEXPLOSION_BIN, BULLET_BULLETGLUE_BIN, BULLET_BULLETMISSILE_BIN,
+    BULLET_BULLETRIGID_BIN, BULLET_BULLETSTATUSERROR_BIN, PARAM_BULLETHITSEPARAM_BIN,
+    PARAM_BULLETHITSFXPARAM_BIN,
 };
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::enemy::EnemyWeaponSt;
@@ -331,6 +332,382 @@ pub struct MissileFlight {
     pub close_act_start_dist: f32,
     /// `CloseActStartFrame` (+0x5e): close-trigger minimum age, frames.
     pub close_act_start_frame: f32,
+}
+
+/// `BULLET__GLUE_ST` (`param/def/bulletglue.def`, row size 0x48) reduced to the columns the
+/// glue controller reads.
+///
+/// 360 chain: `0x828e7f38` allocates the 0x20-byte glue controller (vtable `0x820a35e0`,
+/// row pointer at controller +0x8). `0x828e8848` dispatches state 0 `0x828e8038` (attached:
+/// fuse + payload), state 1 `0x828e8758` (search/fire), state 2 `0x828e8430` (wait for the
+/// payload), state 3 `0x828e8218` (glue flight) and state 4 teardown `0x828e82e8`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GlueSpec {
+    /// `BulletID` (+0x20): payload bullet spawned by `0x828e7e80` after
+    /// `BulletLaunchDelayFrame`.
+    pub bullet_id: u32,
+    /// `AirCP` (+0x24): drag coefficient in the state-3 flight step (`0x828e8218` ->
+    /// `0x828dd2e0`).
+    pub air_cp: f32,
+    /// `Gravity` (+0x28): downward acceleration; `0x828e8218` converts the row value with
+    /// `1/60` (`0x82004408`) before subtracting it from the flight delta.
+    pub gravity: f32,
+    /// `LifeTimeFrame` (+0x2c): lifetime in 60 Hz frames (state 0 writes
+    /// `LifeTimeFrame * 1/60` to the owner bullet `+0x290`).
+    pub life_time_frame: i32,
+    /// `GluedProximityFuseRange` (+0x30): post-attach proximity fuse radius in metres.
+    /// State 0 `0x828e8038` creates the fuse `0x828ef258` and arms it through
+    /// `0x828ef760`, which passes `range` and `range * 0.5` (`0x8202081c`) to the physics
+    /// sphere ctor `0x82b8dd58`.
+    pub glued_proximity_fuse_range: f32,
+    /// `SearchVolAng` (+0x34): search half-angle in degrees. `0x828e8488` multiplies it by
+    /// `0x8371c0e8` (deg2rad) and copies the result to all four cone angle slots.
+    pub search_vol_ang: f32,
+    /// `SearchVolDist` (+0x38): search distance in metres, copied directly to the volume
+    /// query in `0x828e8488`.
+    pub search_vol_dist: f32,
+    /// `BulletLaunchDelayFrame` (+0x3c): 60 Hz frames before `BulletID` spawns
+    /// (`0x828e8038` compares `delay * 1/60` against the state timer).
+    pub bullet_launch_delay_frame: u16,
+    /// `ShootBulletID` (+0x40): child bullet fired at the searched target
+    /// (`0x828e8758` passes row +0x40 to the burst ctor `0x828ddc50`).
+    pub shoot_bullet_id: u32,
+    /// `OnceShootCount` (+0x44): children per salvo (`0x828de0c8` loop count).
+    pub once_shoot_count: u8,
+    /// `ShootInterval` (+0x45): 60 Hz frames between salvos. `0x828de278` multiplies it by
+    /// `1/60` (`0x82004408`); `0` writes `-1.0` (`0x82000fc8`) and fires one salvo only.
+    pub shoot_interval: u8,
+    /// `ShootSpeed` (+0x46): child launch speed in m/s (`0x828de0c8` reads the halfword and
+    /// stores it in the shoot request).
+    pub shoot_speed: f32,
+}
+
+impl GlueSpec {
+    pub fn from_row(row: &BulletGlueSt) -> Self {
+        Self {
+            bullet_id: row.bullet_id,
+            air_cp: row.air_cp,
+            gravity: row.gravity,
+            life_time_frame: row.life_time_frame,
+            glued_proximity_fuse_range: row.glued_proximity_fuse_range,
+            search_vol_ang: row.search_vol_ang,
+            search_vol_dist: row.search_vol_dist,
+            bullet_launch_delay_frame: row.bullet_launch_delay_frame,
+            shoot_bullet_id: row.shoot_bullet_id,
+            once_shoot_count: row.once_shoot_count,
+            shoot_interval: row.shoot_interval,
+            shoot_speed: f32::from(row.shoot_speed),
+        }
+    }
+
+    /// `LifeTimeFrame` is authored in 60 Hz frames (`0x82004408` = 1/60 in state 0).
+    pub fn life_seconds(&self) -> f32 {
+        if self.life_time_frame > 0 {
+            self.life_time_frame as f32 * TICK_DT
+        } else {
+            0.0
+        }
+    }
+
+    /// `BulletLaunchDelayFrame` is authored in 60 Hz frames (`0x828e8038`).
+    pub fn launch_delay_seconds(&self) -> f32 {
+        f32::from(self.bullet_launch_delay_frame) * TICK_DT
+    }
+
+    /// `GluedProximityFuseRange` (+0x30), metres. `0` disables the fuse.
+    pub fn fuse_radius(&self) -> f32 {
+        self.glued_proximity_fuse_range.max(0.0)
+    }
+
+    /// `SearchVolAng` (+0x34) is a half-angle in degrees, clamped to the valid cone range.
+    pub fn search_half_angle_deg(&self) -> f32 {
+        self.search_vol_ang.clamp(0.0, 180.0)
+    }
+
+    /// Cosine of `SearchVolAng * 0x8371c0e8` (deg2rad), used by [`Glue::search_target`].
+    pub fn search_cone_cos(&self) -> f32 {
+        self.search_half_angle_deg().to_radians().cos()
+    }
+
+    /// `SearchVolDist` (+0x38), metres. `0` disables target search.
+    pub fn search_range(&self) -> f32 {
+        self.search_vol_dist.max(0.0)
+    }
+
+    /// `ShootInterval` (+0x45) converted by `0x828de278` to seconds. `None` when the row
+    /// value is 0: the 360 code stores `-1.0` and fires a single salvo.
+    pub fn shoot_interval_seconds(&self) -> Option<f32> {
+        (self.shoot_interval > 0).then(|| f32::from(self.shoot_interval) * TICK_DT)
+    }
+
+    /// Children in one salvo (`OnceShootCount`, +0x44), capped to the 255-loop budget.
+    pub fn salvo_count(&self) -> u8 {
+        self.once_shoot_count
+    }
+}
+
+/// The glue controller state selected by `0x828e8848`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GluePhase {
+    /// State 3 `0x828e8218`: ballistic glue flight.
+    #[default]
+    Flying,
+    /// State 0 `0x828e8038`: stuck to the impact point, waiting for the fuse / payload.
+    Attached,
+    /// State 1 `0x828e8758`: searched a target and is firing salvos.
+    Burst,
+    /// State 4 `0x828e82e8`: all children/effects released.
+    Spent,
+}
+
+/// One deterministic output of [`Glue::step_attached`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GlueStep {
+    None,
+    /// Spawn the `BulletID` payload (`0x828e7e80`) along `dir`.
+    Payload { bullet_id: u32, dir: Vec3 },
+    /// Fire `count` children of `bullet_id` in one salvo (`0x828de0c8`).
+    Salvo {
+        bullet_id: u32,
+        dir: Vec3,
+        count: u8,
+        speed: f32,
+    },
+    Despawn,
+}
+
+/// Runtime glue controller (`0x828e7f38`, 0x20 bytes on 360: vtable +0x0, owner bullet
+/// +0x4, row +0x8, state +0xc, state timer +0x10, payload +0x14, fuse +0x18, burst +0x1c).
+#[derive(Clone, Copy, Debug)]
+pub struct Glue {
+    pub spec: GlueSpec,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    /// Search-cone axis (`0x828e8488` takes the owning bullet's rotation).
+    pub forward: Vec3,
+    pub phase: GluePhase,
+    /// 60 Hz state timer (`+0x10`), reset to 0 by `0x828e7f08` when the state changes.
+    pub age: f32,
+    /// Remaining life in seconds (`LifeTimeFrame / 60`).
+    pub life: f32,
+    /// Salvo timer in seconds (`0x828de278`).
+    pub burst_timer: f32,
+    pub payload_spawned: bool,
+}
+
+impl Glue {
+    pub fn new(spec: GlueSpec, position: Vec3, dir: Vec3, speed: f32) -> Self {
+        let dir = dir.normalize_or_zero();
+        let dir = if dir == Vec3::ZERO { Vec3::NEG_Z } else { dir };
+        Self {
+            spec,
+            position,
+            velocity: dir * speed.max(0.0),
+            forward: dir,
+            phase: GluePhase::Flying,
+            age: 0.0,
+            life: spec.life_seconds(),
+            burst_timer: 0.0,
+            payload_spawned: false,
+        }
+    }
+
+    /// Builds a glue controller from a `BULLET__GLUE_ST` row id, if the id names one.
+    pub fn from_bullet_id(id: u32, position: Vec3, dir: Vec3, speed: f32) -> Option<Self> {
+        glue_spec_from_bullet(id).map(|spec| Self::new(spec, position, dir, speed))
+    }
+
+    /// State 3 `0x828e8218`: advance the ballistic glue flight and return the world delta.
+    /// Returns `None` once the row lifetime expires.
+    pub fn step_flight(&mut self, dt: f32) -> Option<Vec3> {
+        if self.phase != GluePhase::Flying {
+            return None;
+        }
+        let frames = dt * TICK_RATE;
+        let speed = self.velocity.length();
+        if speed > 0.0 {
+            let dir = self.velocity / speed;
+            let drag = (speed * self.spec.air_cp * frames).min(speed);
+            self.velocity -= dir * drag;
+        }
+        self.velocity.y -= self.spec.gravity * frames;
+        if self.velocity.length_squared() > 0.0 {
+            self.forward = self.velocity.normalize_or(self.forward);
+        }
+        self.age += dt;
+        if self.life > 0.0 {
+            self.life -= dt;
+            if self.life <= 0.0 {
+                self.phase = GluePhase::Spent;
+                return None;
+            }
+        }
+        let delta = self.velocity * dt;
+        self.position += delta;
+        Some(delta)
+    }
+
+    /// Attaches the controller at an impact point and starts the state-0 timer.
+    pub fn attach(&mut self, position: Vec3, forward: Vec3) {
+        self.position = position;
+        self.velocity = Vec3::ZERO;
+        let forward = forward.normalize_or_zero();
+        if forward != Vec3::ZERO {
+            self.forward = forward;
+        }
+        self.phase = GluePhase::Attached;
+        self.age = 0.0;
+        self.burst_timer = 0.0;
+    }
+
+    /// Any target inside `GluedProximityFuseRange` (+0x30), metres.
+    pub fn fuse_triggered_at(&self, targets: &[Vec3]) -> bool {
+        let radius = self.spec.fuse_radius();
+        radius > 0.0
+            && targets
+                .iter()
+                .any(|pos| (*pos - self.position).length_squared() <= radius * radius)
+    }
+
+    /// Any target inside `GluedProximityFuseRange` (+0x30), metres.
+    pub fn fuse_triggered(&self, targets: &[(crate::ids::NetId, Vec3)]) -> bool {
+        let positions: Vec<Vec3> = targets.iter().map(|(_, pos)| *pos).collect();
+        self.fuse_triggered_at(&positions)
+    }
+
+    /// Nearest target inside the `SearchVolAng` / `SearchVolDist` cone (`0x828e8488`).
+    pub fn search_target_pos(&self, targets: &[Vec3]) -> Option<Vec3> {
+        let range = self.spec.search_range();
+        if range <= 0.0 {
+            return None;
+        }
+        let cos_half = self.spec.search_cone_cos();
+        let mut best: Option<(f32, Vec3)> = None;
+        for pos in targets {
+            let offset = *pos - self.position;
+            let dist_sq = offset.length_squared();
+            if dist_sq <= 0.0 || dist_sq > range * range {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            if (offset / dist).dot(self.forward) < cos_half {
+                continue;
+            }
+            if best.map_or(true, |(best_dist, _)| dist < best_dist) {
+                best = Some((dist, *pos));
+            }
+        }
+        best.map(|(_, pos)| pos)
+    }
+
+    /// Nearest target inside the `SearchVolAng` / `SearchVolDist` cone (`0x828e8488`).
+    pub fn search_target(
+        &self,
+        targets: &[(crate::ids::NetId, Vec3)],
+    ) -> Option<crate::ids::NetId> {
+        let range = self.spec.search_range();
+        if range <= 0.0 {
+            return None;
+        }
+        let cos_half = self.spec.search_cone_cos();
+        let mut best: Option<(f32, crate::ids::NetId)> = None;
+        for (id, pos) in targets {
+            let offset = *pos - self.position;
+            let dist_sq = offset.length_squared();
+            if dist_sq <= 0.0 || dist_sq > range * range {
+                continue;
+            }
+            let dist = dist_sq.sqrt();
+            if (offset / dist).dot(self.forward) < cos_half {
+                continue;
+            }
+            if best.map_or(true, |(best_dist, _)| dist < best_dist) {
+                best = Some((dist, *id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// State 0/1 `0x828e8038` / `0x828e8758`: fuse, payload delay, and salvo timing.
+    /// Position-only form used by `acvd-game`, where targets are Bevy entities rather than
+    /// simulation `NetId`s.
+    pub fn step_attached_pos(&mut self, dt: f32, targets: &[Vec3]) -> GlueStep {
+        if self.phase == GluePhase::Spent {
+            return GlueStep::Despawn;
+        }
+        if self.life > 0.0 {
+            self.life -= dt;
+            if self.life <= 0.0 {
+                self.phase = GluePhase::Spent;
+                return GlueStep::Despawn;
+            }
+        }
+        self.age += dt;
+        match self.phase {
+            GluePhase::Flying | GluePhase::Spent => GlueStep::None,
+            GluePhase::Attached => {
+                let fuse = self.fuse_triggered_at(targets);
+                let payload_due = self.spec.bullet_id > 0
+                    && !self.payload_spawned
+                    && (fuse || self.age >= self.spec.launch_delay_seconds());
+                if payload_due {
+                    self.payload_spawned = true;
+                    if !fuse && self.spec.shoot_bullet_id != 0 {
+                        self.phase = GluePhase::Burst;
+                        self.burst_timer = 0.0;
+                    }
+                    return GlueStep::Payload {
+                        bullet_id: self.spec.bullet_id,
+                        dir: self.forward,
+                    };
+                }
+                if self.spec.shoot_bullet_id != 0 {
+                    self.phase = GluePhase::Burst;
+                    self.burst_timer = 0.0;
+                    return GlueStep::None;
+                }
+                GlueStep::None
+            }
+            GluePhase::Burst => {
+                if self.burst_timer > 0.0 {
+                    self.burst_timer -= dt;
+                    if self.burst_timer > 0.0 {
+                        return GlueStep::None;
+                    }
+                }
+                let Some(target_pos) = self.search_target_pos(targets) else {
+                    return GlueStep::None;
+                };
+                let dir = (target_pos - self.position).normalize_or(self.forward);
+                if let Some(interval) = self.spec.shoot_interval_seconds() {
+                    self.burst_timer = interval;
+                } else {
+                    self.phase = GluePhase::Spent;
+                }
+                GlueStep::Salvo {
+                    bullet_id: self.spec.shoot_bullet_id,
+                    dir,
+                    count: self.spec.salvo_count(),
+                    speed: self.spec.shoot_speed,
+                }
+            }
+        }
+    }
+
+    /// State 0/1 `0x828e8038` / `0x828e8758`: fuse, payload delay, and salvo timing.
+    pub fn step_attached(
+        &mut self,
+        dt: f32,
+        targets: &[(crate::ids::NetId, Vec3)],
+    ) -> GlueStep {
+        let positions: Vec<Vec3> = targets.iter().map(|(_, pos)| *pos).collect();
+        self.step_attached_pos(dt, &positions)
+    }
+}
+
+/// Resolves the glue controller spec for a `BULLET__GLUE_ST` row id.
+pub fn glue_spec_from_bullet(id: u32) -> Option<GlueSpec> {
+    find(BULLET_BULLETGLUE_BIN, id).map(|row| GlueSpec::from_row(&row.data))
 }
 
 /// `ENEMY_WEAPON_ST` (`param/def/enemyweapon.def`, row size 0x44) reduced to the columns the
@@ -4067,5 +4444,175 @@ mod tests {
         let blast = impact_blast_from_bullet(wire.id).expect("explosion row");
         assert!(blast.wire_through);
         assert_eq!(blast.collision_filter(), 0x2010_0004);
+    }
+
+    // `0x828e7f38` glue controller / `0x828e8848` state dispatch. The four formerly-UNWIRED
+    // columns are `GluedProximityFuseRange` +0x30, `SearchVolAng` +0x34,
+    // `SearchVolDist` +0x38 and `ShootInterval` +0x45.
+    #[test]
+    fn glue_spec_reads_the_four_live_columns() {
+        // 4150000 `カブラカン用近接信管地雷テスト`: fuse 100 m, no search, one shot.
+        let mine = glue_spec_from_bullet(4150000).expect("glue row 4150000");
+        assert_eq!(mine.fuse_radius(), 100.0);
+        assert_eq!(mine.search_range(), 0.0);
+        assert_eq!(mine.search_half_angle_deg(), 0.0);
+        assert_eq!(mine.shoot_interval_seconds(), None);
+
+        // 35010 `イクバール トラップ１`: ±90 deg / 200 m search, 255-frame salvo interval.
+        let trap = glue_spec_from_bullet(35010).expect("glue row 35010");
+        assert_eq!(trap.search_half_angle_deg(), 90.0);
+        assert_eq!(trap.search_range(), 200.0);
+        assert!((trap.search_cone_cos() - 0.0).abs() < 1e-6);
+        assert_eq!(trap.salvo_count(), 0);
+        assert!((trap.shoot_interval_seconds().unwrap() - 4.25).abs() < 1e-6);
+    }
+
+    // `0x828e8488`: `SearchVolAng` is a half-angle in degrees (`0x8371c0e8` = deg2rad) and
+    // `SearchVolDist` is a metre range; the nearest target inside both wins.
+    #[test]
+    fn glue_search_uses_search_angle_and_distance() {
+        let spec = GlueSpec {
+            search_vol_ang: 90.0,
+            search_vol_dist: 200.0,
+            shoot_bullet_id: 10,
+            once_shoot_count: 3,
+            ..GlueSpec::default()
+        };
+        let mut glue = Glue::new(spec, Vec3::ZERO, Vec3::NEG_Z, 0.0);
+        glue.attach(Vec3::ZERO, Vec3::NEG_Z);
+
+        assert_eq!(
+            glue.search_target(&[(NetId(1), Vec3::new(0.0, 0.0, -199.0))]),
+            Some(NetId(1))
+        );
+        assert_eq!(
+            glue.search_target(&[(NetId(1), Vec3::new(0.0, 0.0, -201.0))]),
+            None
+        );
+        // 45 deg off the cone axis is inside a 90 deg half-angle.
+        let off_axis = Vec3::new(100.0, 0.0, -100.0);
+        assert_eq!(glue.search_target(&[(NetId(2), off_axis)]), Some(NetId(2)));
+        // Straight behind (180 deg) is outside.
+        assert_eq!(
+            glue.search_target(&[(NetId(3), Vec3::new(0.0, 0.0, 100.0))]),
+            None
+        );
+        // Nearest of two valid targets.
+        let near = NetId(4);
+        let far = NetId(5);
+        assert_eq!(
+            glue.search_target(&[
+                (far, Vec3::new(0.0, 0.0, -180.0)),
+                (near, Vec3::new(0.0, 0.0, -20.0)),
+            ]),
+            Some(near)
+        );
+    }
+
+    // `0x828e8038` -> `0x828ef760`: `GluedProximityFuseRange` (+0x30) is the post-attach
+    // fuse radius; crossing it releases the payload before `BulletLaunchDelayFrame` (+0x3c).
+    #[test]
+    fn glue_fuse_range_gates_the_payload() {
+        let spec = GlueSpec {
+            bullet_id: 77,
+            bullet_launch_delay_frame: 600,
+            glued_proximity_fuse_range: 100.0,
+            ..GlueSpec::default()
+        };
+        let mut glue = Glue::new(spec, Vec3::ZERO, Vec3::NEG_Z, 0.0);
+        glue.attach(Vec3::ZERO, Vec3::NEG_Z);
+
+        // Outside 100 m: the 10 s payload delay has not elapsed.
+        let outside = [(NetId(1), Vec3::new(0.0, 0.0, -101.0))];
+        assert!(!glue.fuse_triggered(&outside));
+        assert_eq!(glue.step_attached(1.0 / 60.0, &outside), GlueStep::None);
+
+        // Inside 100 m: the fuse triggers the payload immediately.
+        let inside = [(NetId(1), Vec3::new(0.0, 0.0, -99.0))];
+        assert!(glue.fuse_triggered(&inside));
+        assert!(matches!(
+            glue.step_attached(1.0 / 60.0, &inside),
+            GlueStep::Payload { bullet_id: 77, .. }
+        ));
+    }
+
+    // `0x828de278`: `ShootInterval` (+0x45) is scaled by 1/60 (`0x82004408`); 0 stores
+    // `-1.0` (`0x82000fc8`) and fires one salvo. `0x828de0c8` emits OnceShootCount children.
+    #[test]
+    fn glue_salvo_interval_uses_shoot_interval_frames() {
+        let spec = GlueSpec {
+            search_vol_ang: 90.0,
+            search_vol_dist: 200.0,
+            shoot_bullet_id: 10,
+            once_shoot_count: 3,
+            shoot_interval: 255,
+            shoot_speed: 20.0,
+            ..GlueSpec::default()
+        };
+        let mut glue = Glue::new(spec, Vec3::ZERO, Vec3::NEG_Z, 0.0);
+        glue.attach(Vec3::ZERO, Vec3::NEG_Z);
+        let targets = [(NetId(1), Vec3::new(0.0, 0.0, -50.0))];
+
+        // First attached tick switches to Burst; the next tick fires the salvo.
+        assert_eq!(glue.step_attached(1.0 / 60.0, &targets), GlueStep::None);
+        assert!(matches!(
+            glue.step_attached(1.0 / 60.0, &targets),
+            GlueStep::Salvo {
+                bullet_id: 10,
+                count: 3,
+                speed: 20.0,
+                ..
+            }
+        ));
+
+        // 4.0 s later the 4.25 s interval has not elapsed.
+        assert_eq!(glue.step_attached(4.0, &targets), GlueStep::None);
+        // Remaining 0.25 s completes the interval.
+        assert!(matches!(
+            glue.step_attached(0.25, &targets),
+            GlueStep::Salvo { count: 3, .. }
+        ));
+
+        // Interval 0 is one salvo only.
+        let one_shot = GlueSpec {
+            search_vol_ang: 90.0,
+            search_vol_dist: 200.0,
+            shoot_bullet_id: 10,
+            once_shoot_count: 1,
+            shoot_interval: 0,
+            ..GlueSpec::default()
+        };
+        let mut glue = Glue::new(one_shot, Vec3::ZERO, Vec3::NEG_Z, 0.0);
+        glue.attach(Vec3::ZERO, Vec3::NEG_Z);
+        let _ = glue.step_attached(1.0 / 60.0, &targets);
+        assert!(matches!(
+            glue.step_attached(1.0 / 60.0, &targets),
+            GlueStep::Salvo { count: 1, .. }
+        ));
+        assert_eq!(glue.phase, GluePhase::Spent);
+    }
+
+    // `0x828e8218` state-3 flight: row +0x24 AirCP applies drag and row +0x28 Gravity
+    // subtracts `gravity / 60` per tick; row +0x2c LifeTimeFrame bounds the flight.
+    #[test]
+    fn glue_flight_uses_air_cp_gravity_and_lifetime() {
+        let spec = GlueSpec {
+            air_cp: 0.0,
+            gravity: 1.1,
+            life_time_frame: 60,
+            ..GlueSpec::default()
+        };
+        let mut glue = Glue::new(spec, Vec3::ZERO, Vec3::NEG_Z, 100.0);
+        let delta = glue.step_flight(1.0 / 60.0).expect("first flight tick");
+        assert!((delta.z + 100.0 / 60.0).abs() < 1e-5);
+        assert!((glue.velocity.y + 1.1).abs() < 1e-5);
+        assert!((glue.life - 59.0 / 60.0).abs() < 1e-5);
+
+        // Lifetime 60 frames = 1 s.
+        for _ in 1..60 {
+            let _ = glue.step_flight(1.0 / 60.0);
+        }
+        assert!(glue.step_flight(1.0 / 60.0).is_none());
+        assert_eq!(glue.phase, GluePhase::Spent);
     }
 }

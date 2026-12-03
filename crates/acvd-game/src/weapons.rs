@@ -777,6 +777,9 @@ pub struct Gun {
     pub flight: Flight,
     pub missile_flight: Option<MissileFlight>,
     pub blade: Option<BladeSpec>,
+    /// `BULLET__GLUE_ST` controller spec when the shot row is `bullet/bulletglue.bin`
+    /// (`0x828e7f38` glue controller, update `0x828e8848`).
+    pub glue: Option<simw::GlueSpec>,
     /// True when `sub +0x00 == 1` (`0x82478850`): enables multi-lock missile acquisition.
     pub is_missile: bool,
     /// Weapon's own max simultaneous missile locks (`0x82478cd0`: `burst_count` if `lock_use_burst != 0`, else `lock_once.max(1)`).
@@ -1068,6 +1071,8 @@ pub enum Kind {
     Energy,
     Missile,
     Blade,
+    /// `bullet/bulletglue.bin` mine/trap row; stepped by [`step_glue`].
+    Glue,
     Skip,
 }
 
@@ -1438,6 +1443,21 @@ pub struct Missile {
     /// Recursion depth for sub-munition splitting (`0` for parent, `1` for spawned children).
     pub split_depth: u8,
     pub blast: Option<ImpactBlast>,
+}
+
+/// `bullet/bulletglue.bin` mine/trap controller (`0x828e7f38`; state update `0x828e8848`).
+#[derive(Component, Clone, Copy, Debug)]
+pub struct GlueProjectile {
+    pub owner: Owner,
+    pub sim: simw::Glue,
+    pub damage_type: DamageType,
+    pub damage_power: f32,
+    pub damage_recoil: f32,
+    pub hit: i32,
+    pub map_hit: Option<&'static BullethitParamSt>,
+    pub hit_se: HitSe,
+    /// Payload nesting guard: a self-referential test row (`4150000`) may not re-attach.
+    pub depth: u8,
 }
 
 /// One sub-munition spawned when a split missile executes `close_act_id == 8` (`0x828de0c8`).
@@ -2002,6 +2022,26 @@ pub(crate) fn spawn_enemy_shot(
 ) {
     let dir = aim.normalize_or_zero();
     if dir == Vec3::ZERO || gun.kind == Kind::Skip {
+        return;
+    }
+    if let Some(spec) = gun.glue {
+        let glue = simw::Glue::new(spec, origin, dir, gun.init_speed.max(1.0));
+        commands.spawn((
+            Transform::from_translation(origin).looking_to(dir, Vec3::Y),
+            GlueProjectile {
+                owner: Owner::Enemy,
+                sim: glue,
+                damage_type: gun.damage_type,
+                damage_power: gun.damage_power,
+                damage_recoil: gun.damage_recoil,
+                hit: gun.fx.hit,
+                map_hit: gun.fx.hit_row,
+                hit_se: gun.hit_se,
+                depth: 0,
+            },
+            Mesh3d(assets.mesh.clone()),
+            MeshMaterial3d(assets.enemy_rigid.clone()),
+        ));
         return;
     }
     if gun.shoot > 0 {
@@ -4367,6 +4407,176 @@ pub fn step_missiles(
     }
 }
 
+/// Builds the child-gun used by one glue payload / salvo round. The child resolves its own
+/// `bullet/*.bin` row; `glue` is cleared so this path never re-enters the attached controller
+/// (a self-referential test row such as 4150000 stops at `GlueProjectile::depth == 1`).
+fn glue_child_gun(id: u32, owner: Owner, speed: f32) -> Option<Gun> {
+    let (kind, flight, missile_flight, init_speed) = match owner {
+        Owner::Player => flight(id, speed),
+        Owner::Enemy => enemy_flight(id, speed),
+    };
+    if kind == Kind::Skip {
+        return None;
+    }
+    let mut gun = silent();
+    gun.kind = kind;
+    gun.flight = flight;
+    gun.missile_flight = missile_flight;
+    gun.init_speed = init_speed.max(speed).max(1.0);
+    gun.glue = None;
+    Some(gun)
+}
+
+fn spawn_glue_round(
+    commands: &mut Commands,
+    parent: &GlueProjectile,
+    bullet_id: u32,
+    dir: Vec3,
+    speed: f32,
+) {
+    if bullet_id == 0 {
+        return;
+    }
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return;
+    }
+    let at = parent.sim.position + dir * 0.5;
+    let tf = Transform::from_translation(at).looking_to(dir, Vec3::Y);
+    if let Some(spec) = simw::glue_spec_from_bullet(bullet_id) {
+        if parent.depth == 0 {
+            let sim = simw::Glue::new(spec, at, dir, speed.max(1.0));
+            commands.spawn((
+                tf,
+                GlueProjectile {
+                    owner: parent.owner,
+                    sim,
+                    damage_type: parent.damage_type,
+                    damage_power: parent.damage_power,
+                    damage_recoil: parent.damage_recoil,
+                    hit: parent.hit,
+                    map_hit: parent.map_hit,
+                    hit_se: parent.hit_se,
+                    depth: 1,
+                },
+            ));
+            return;
+        }
+    }
+    let Some(mut gun) = glue_child_gun(bullet_id, parent.owner, speed) else {
+        return;
+    };
+    gun.damage_type = parent.damage_type;
+    gun.damage_power = parent.damage_power;
+    gun.damage_recoil = parent.damage_recoil;
+    gun.hit_se = parent.hit_se;
+    gun.fx.hit = parent.hit;
+    gun.fx.hit_row = parent.map_hit;
+    gun.shoot = 0;
+    if gun.kind == Kind::Missile {
+        let missile = Missile::from_gun_owned(&gun, dir, None, parent.owner);
+        commands.spawn((tf, missile));
+    } else {
+        let shot = Projectile::from_gun_owned(&gun, dir, parent.owner);
+        commands.spawn((tf, shot));
+    }
+}
+
+/// Steps `bullet/bulletglue.bin` controllers (`0x828e8848`):
+/// state 3 flight (`0x828e8218`), attach on impact, state-0 fuse/payload (`0x828e8038`), and
+/// state-1 search/burst (`0x828e8758` / `0x828de278`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn step_glue(
+    time: Res<Time>,
+    piloting: Res<Piloting>,
+    collision: Res<Collision>,
+    mut commands: Commands,
+    player: Query<&Transform, (With<PlayerHealth>, Without<GlueProjectile>)>,
+    targets: Query<&Transform, (With<Target>, Without<GlueProjectile>)>,
+    mut glues: Query<
+        (Entity, &mut GlueProjectile, &mut Transform),
+        (Without<PlayerHealth>, Without<Target>),
+    >,
+) {
+    if !piloting.0 {
+        return;
+    }
+    let dt = time.delta_secs();
+    let player_points: Vec<Vec3> = player.iter().map(|t| t.translation + Vec3::Y * 2.0).collect();
+    let target_points: Vec<Vec3> = targets.iter().map(|t| t.translation).collect();
+    for (e, mut glue, mut transform) in &mut glues {
+        let points: &[Vec3] = match glue.owner {
+            Owner::Enemy => &player_points,
+            Owner::Player => &target_points,
+        };
+        if glue.sim.phase == simw::GluePhase::Flying {
+            let prev = transform.translation;
+            let Some(delta) = glue.sim.step_flight(dt) else {
+                commands.entity(e).despawn();
+                continue;
+            };
+            let next = prev + delta;
+            let terrain = collision.raycast_with_surface(prev, next, RayFilter::Bullet);
+            let mut best: Option<(f32, Vec3, Vec3)> = None;
+            for pos in points {
+                if let Some((t, hit, normal)) =
+                    damage::segment_hits_sphere(prev, next, *pos, 2.0)
+                {
+                    if best.map_or(true, |(best_t, _, _)| t < best_t) {
+                        best = Some((t, hit, normal));
+                    }
+                }
+            }
+            let hit = best
+                .or_else(|| terrain.map(|(t, pos, normal, _, _)| (t, pos, normal)));
+            if let Some((_, pos, normal)) = hit {
+                glue.sim.attach(pos, normal);
+                transform.translation = pos;
+            } else {
+                transform.translation = next;
+                if delta.length_squared() > 0.0 {
+                    transform.look_to(delta.normalize(), Vec3::Y);
+                }
+            }
+            continue;
+        }
+        match glue.sim.step_attached_pos(dt, points) {
+            simw::GlueStep::Payload { bullet_id, dir } => {
+                spawn_glue_round(&mut commands, &glue, bullet_id, dir, 0.0);
+            }
+            simw::GlueStep::Salvo {
+                bullet_id,
+                dir,
+                count,
+                speed,
+            } => {
+                let count = count as usize;
+                if count == 0 {
+                    continue;
+                }
+                let up_hint = if dir.y.abs() > 0.98 { Vec3::X } else { Vec3::Y };
+                let right = dir.cross(up_hint).normalize_or(Vec3::X);
+                let up = right.cross(dir).normalize_or(Vec3::Y);
+                for k in 0..count {
+                    let child_dir = if count == 1 {
+                        dir
+                    } else {
+                        let az = std::f32::consts::TAU * k as f32 / count as f32 + 0.35;
+                        let radial = right * az.cos() + up * az.sin();
+                        (dir * 0.966 + radial * 0.259).normalize_or(dir)
+                    };
+                    spawn_glue_round(&mut commands, &glue, bullet_id, child_dir, speed);
+                }
+            }
+            simw::GlueStep::Despawn => {
+                commands.entity(e).despawn();
+            }
+            simw::GlueStep::None => {}
+        }
+        transform.translation = glue.sim.position;
+    }
+}
+
 /// Steps the player AC's stagger timer, plays destruction explosion on AP == 0, and cleanly
 /// respawns the player at the map start point after `PLAYER_RESPAWN_SECS`.
 #[allow(clippy::too_many_arguments)]
@@ -4794,6 +5004,7 @@ pub(crate) fn silent() -> Gun {
         flight: Flight::default(),
         missile_flight: None,
         blade: None,
+        glue: None,
         is_missile: false,
         weapon_lock_max: 0,
         burst_count: 1,
@@ -4845,6 +5056,7 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
     let damage_type = DamageType::from_raw(part_field(id, category, "damage_type") as u8);
     let (kind, flight, missile_flight, blade, speed) =
         flight_or_blade(bullet_id, init_speed, damage_type, magazine);
+    let glue = simw::glue_spec_from_bullet(bullet_id);
     let hit_id = part_field(id, category, "hit_id") as u32;
     let (fx, hit_se) = fx_and_hit_se_for(hit_id);
     let sound = weapon_sound_row(hit_id);
@@ -4910,6 +5122,7 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
         flight,
         missile_flight,
         blade,
+        glue,
         is_missile,
         weapon_lock_max,
         burst_count,
@@ -5033,6 +5246,7 @@ fn enemy_gun_from_record(data: &[u8]) -> Gun {
     if kind == Kind::Skip {
         return silent();
     }
+    let glue = simw::glue_spec_from_bullet(bullet_id);
     let (fx, hit_se) = enemy_fx_and_hit_se_for(hit_id);
     let sound = enemy_weapon_sound_row(hit_id);
     let is_missile = be.u8(308).unwrap_or(0) == 1 || kind == Kind::Missile;
@@ -5051,6 +5265,7 @@ fn enemy_gun_from_record(data: &[u8]) -> Gun {
         flight,
         missile_flight,
         blade: None,
+        glue,
         is_missile,
         weapon_lock_max: if is_missile { 1 } else { 0 },
         burst_count,
@@ -5137,6 +5352,9 @@ fn enemy_fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
 }
 
 fn enemy_flight(id: u32, init_speed: f32) -> (Kind, Flight, Option<MissileFlight>, f32) {
+    if simw::glue_spec_from_bullet(id).is_some() {
+        return (Kind::Glue, Flight::default(), None, init_speed.max(100.0));
+    }
     if let Some(row) = find(PARAM_ENEMY_BULLET_ENEMYBULLETMISSILE_BIN, id)
         .or_else(|| find(BULLET_BULLETMISSILE_BIN, id))
     {
@@ -5360,6 +5578,9 @@ fn flight_or_blade(
 }
 
 fn flight(id: u32, init_speed: f32) -> (Kind, Flight, Option<MissileFlight>, f32) {
+    if simw::glue_spec_from_bullet(id).is_some() {
+        return (Kind::Glue, Flight::default(), None, init_speed.max(100.0));
+    }
     if let Some(row) = find(BULLET_BULLETMISSILE_BIN, id) {
         let d = &row.data;
         let mf = MissileFlight {
@@ -8071,6 +8292,31 @@ mod tests {
             "quad ready-position cannon reload {} must be faster than biped {}",
             arm_quad.hands[0].reload_time,
             arm_biped.hands[0].reload_time
+        );
+    }
+
+    // `0x828e7f38` glue controller / `0x828e8848` update: `bullet/bulletglue.bin` rows
+    // resolve to `Kind::Glue` and carry the four live columns (fuse +0x30, search angle
+    // +0x34, search distance +0x38, salvo interval +0x45).
+    #[test]
+    fn glue_bullet_rows_resolve_to_the_controller() {
+        let (kind, _, _, speed) = enemy_flight(35010, 0.0);
+        assert_eq!(kind, Kind::Glue);
+        assert_eq!(speed, 100.0);
+        let spec = simw::glue_spec_from_bullet(35010).expect("glue row 35010");
+        assert_eq!(spec.search_vol_ang, 90.0);
+        assert_eq!(spec.search_vol_dist, 200.0);
+        assert_eq!(spec.shoot_interval, 255);
+        // `0x828de278`: 255 * 1/60 (`0x82004408`) = 4.25 s.
+        assert!((spec.shoot_interval_seconds().unwrap() - 4.25).abs() < 1e-6);
+
+        let (kind, _, _, _) = flight(4150000, 0.0);
+        assert_eq!(kind, Kind::Glue);
+        assert_eq!(
+            simw::glue_spec_from_bullet(4150000)
+                .expect("glue row 4150000")
+                .fuse_radius(),
+            100.0
         );
     }
 
