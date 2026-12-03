@@ -750,6 +750,10 @@ pub struct BladeSpec {
     pub blade_radius: f32,
     /// Max targets struck per swing (`BulletBladeSt.damage_hit_count_chara`).
     pub max_hits: u8,
+    /// Max map objects struck per swing (`BulletBladeSt.damage_hit_count_map`, `+0x22`).
+    /// `0x8298fd00` behavior 5 reads `+0x22` into `0x8298fea0` `+0x35`; `0x829a8a28`
+    /// gates each map victim at that limit.
+    pub max_map_hits: u8,
     /// Multi-target cleave power multiplier (`BulletBladeSt.decay_power`).
     pub decay_power: f32,
     /// Multi-target cleave recoil multiplier (`BulletBladeSt.decay_recoil`).
@@ -2476,6 +2480,7 @@ pub fn fire(
                             hit_radius: blade.hit_radius,
                             blade_radius: blade.blade_radius,
                             max_hits: blade.max_hits,
+                            max_map_hits: blade.max_map_hits,
                             near_hit_only: blade.near_hit_only,
                             decay_power: blade.decay_power,
                             decay_recoil: blade.decay_recoil,
@@ -2857,6 +2862,7 @@ pub fn fire(
                     hit_radius: blade.hit_radius,
                     blade_radius: blade.blade_radius,
                     max_hits: blade.max_hits,
+                    max_map_hits: blade.max_map_hits,
                     near_hit_only: blade.near_hit_only,
                     decay_power: blade.decay_power,
                     decay_recoil: blade.decay_recoil,
@@ -3679,6 +3685,7 @@ pub fn step_overed_weapon(
                             hit_radius: blade.hit_radius,
                             blade_radius: blade.blade_radius,
                             max_hits: blade.max_hits,
+                            max_map_hits: blade.max_map_hits,
                             near_hit_only: blade.near_hit_only,
                             decay_power: blade.decay_power,
                             decay_recoil: blade.decay_recoil,
@@ -4678,7 +4685,7 @@ pub fn step_melee(
     hardpoints: Query<(&Hardpoint, &GlobalTransform)>,
     blade_points: Query<(&EffectPoint, &GlobalTransform)>,
     mut targets: Query<(Entity, &Target, &mut TargetHealth, &mut Transform), Without<Pilot>>,
-    mut props: Query<&mut crate::map::DestructibleProp>,
+    mut props: Query<(Entity, &mut crate::map::DestructibleProp)>,
     mut trails: Query<
         (Entity, &mut Transform, &BladeTrail, &mut BladeSegment),
         (Without<Pilot>, Without<Target>),
@@ -4746,7 +4753,7 @@ pub fn step_melee(
                 horiz_kmh,
                 total_weight,
             );
-            for mut prop in &mut props {
+            for (_entity, mut prop) in &mut props {
                 if !prop.broken
                     && damage::swept_sphere_hits_sphere(a, b, kick_radius, prop.center, prop.radius)
                         .is_some()
@@ -4877,19 +4884,33 @@ pub fn step_melee(
             let sweep_r = blade.launch.blade_radius.max(2.0);
             let tip = origin + forward * reach;
             let max_hits = blade.launch.max_hits.max(1) as usize;
+            let max_map_hits = blade.launch.max_map_hits.max(1) as usize;
 
-            for mut prop in &mut props {
-                if !prop.broken
-                    && damage::swept_sphere_hits_sphere(
-                        origin,
-                        tip,
-                        sweep_r,
-                        prop.center,
-                        prop.radius,
-                    )
-                    .is_some()
+            for (entity, mut prop) in &mut props {
+                if blade.hit_props.len() >= max_map_hits {
+                    break;
+                }
+                if prop.broken || blade.hit_props.contains(&entity.to_bits()) {
+                    continue;
+                }
+                if damage::swept_sphere_hits_sphere(
+                    origin,
+                    tip,
+                    sweep_r,
+                    prop.center,
+                    prop.radius,
+                )
+                .is_some()
+                    && blade.try_hit_prop(entity.to_bits())
                 {
-                    prop.apply_damage(blade.launch.damage_power.max(1.0));
+                    // `0x8298fd00` behavior 5 reads BulletBladeSt +0x22 into the
+                    // `0x8298fea0` hit shape (+0x35 map count); `0x829a8a28` rejects
+                    // a map victim once it has used its per-swing hits.
+                    let mut damage_power = blade.launch.damage_power.max(1.0);
+                    if !blade.hit_entities.is_empty() || blade.hit_props.len() > 1 {
+                        damage_power *= blade.launch.decay_power.clamp(0.0, 1.0);
+                    }
+                    prop.apply_damage(damage_power);
                 }
             }
 
@@ -5563,6 +5584,7 @@ fn flight_or_blade(
             hit_radius: d.hit_radius,
             blade_radius: d.blade_radius,
             max_hits: d.damage_hit_count_chara.max(1),
+            max_map_hits: d.damage_hit_count_map.max(1),
             decay_power: d.decay_power,
             decay_recoil: d.decay_recoil,
             near_hit_only: d.b_near_hit_only != 0,
@@ -9115,6 +9137,7 @@ mod tests {
         assert_eq!(blade.hit_radius, 10.0);
         assert_eq!(blade.blade_radius, 4.0);
         assert_eq!(blade.max_hits, 1);
+        assert_eq!(blade.max_map_hits, 1, "am7020 bulletblade +0x22");
         assert!(blade.physical, "am7020 is a KE physical blade");
 
         let built = assemble::assemble(AC_ASSEMBLY_DESIGN_ST_SLOTS, design);
@@ -9171,6 +9194,7 @@ mod tests {
             hit_radius: blade.hit_radius,
             blade_radius: blade.blade_radius,
             max_hits: blade.max_hits,
+            max_map_hits: blade.max_map_hits,
             near_hit_only: blade.near_hit_only,
             decay_power: blade.decay_power,
             decay_recoil: blade.decay_recoil,
@@ -9707,6 +9731,7 @@ mod tests {
                 hit_radius: 10.0,
                 blade_radius: 4.0,
                 max_hits: 1,
+                max_map_hits: 1,
                 near_hit_only: false,
                 decay_power: 0.5,
                 decay_recoil: 0.5,
@@ -9730,6 +9755,7 @@ mod tests {
             downward: false,
             trail_spawned: false,
             hit_entities: Vec::new(),
+            hit_props: Vec::new(),
         }
     }
 

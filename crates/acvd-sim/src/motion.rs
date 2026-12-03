@@ -201,6 +201,11 @@ pub struct BladeLaunch {
     pub blade_radius: f32,
     /// Max targets damaged per swing (`BulletBladeSt.damage_hit_count_chara`).
     pub max_hits: u8,
+    /// Max map objects damaged per swing (`BulletBladeSt.damage_hit_count_map`, `+0x22`).
+    /// `0x8298fd00` behavior 5 reads `+0x22` next to `+0x20` into the hit-shape ctor
+    /// `0x8298fea0` (chara count `+0x34`, map count `+0x35`); `0x829a8a28` rejects a
+    /// map victim once its per-swing count reaches this limit.
+    pub max_map_hits: u8,
     /// `BulletBladeSt.b_near_hit_only`: require the 2.0 m near gate for each target.
     pub near_hit_only: bool,
     /// Multi-hit power decay (`BulletBladeSt.decay_power`).
@@ -251,6 +256,25 @@ pub struct BladeAction {
     pub trail_spawned: bool,
     /// Targets already struck during this swing (caps per-target hits at 1, total at `max_hits`).
     pub hit_entities: Vec<u64>,
+    /// Distinct map objects struck during this swing (`damage_hit_count_map`).
+    pub hit_props: Vec<u64>,
+}
+
+impl BladeAction {
+    /// Admits one distinct map object per swing and caps the total at
+    /// `BulletBladeSt.damage_hit_count_map` (`+0x22`). The 360 blade impact shape
+    /// `0x8298fea0` stores the map count at `+0x35`, and `0x829a8a28` rejects the
+    /// victim once its hit count reaches that limit.
+    pub fn try_hit_prop(&mut self, prop: u64) -> bool {
+        if self.hit_props.contains(&prop) {
+            return false;
+        }
+        if self.hit_props.len() >= self.launch.max_map_hits.max(1) as usize {
+            return false;
+        }
+        self.hit_props.push(prop);
+        true
+    }
 }
 /// Where an unturned AC faces: the assembled models' fronts point down -Z in Bevy axes.
 const FORWARD: Vec3 = Vec3::NEG_Z;
@@ -487,6 +511,7 @@ impl AcMotion {
             downward,
             trail_spawned: false,
             hit_entities: Vec::new(),
+            hit_props: Vec::new(),
         });
         true
     }
@@ -2941,6 +2966,7 @@ mod tests {
             hit_radius: 22.0,
             blade_radius: 2.0,
             max_hits: 3,
+            max_map_hits: 3,
             near_hit_only: false,
             decay_power: 0.5,
             decay_recoil: 0.5,
@@ -3541,6 +3567,7 @@ mod tests {
             hit_radius: 22.0,
             blade_radius: 2.0,
             max_hits: 3,
+            max_map_hits: 3,
             near_hit_only: false,
             decay_power: 0.5,
             decay_recoil: 0.5,
@@ -3571,6 +3598,23 @@ mod tests {
         assert_eq!(p.blade.as_ref().unwrap().phase, BladePhase::Charge);
         drive_blade(&mut p, pos, 1);
         assert_eq!(p.blade.as_ref().unwrap().phase, BladePhase::Dash);
+    }
+
+    #[test]
+    fn blade_map_hit_count_caps_distinct_map_objects() {
+        // `BulletBladeSt.damage_hit_count_map` (+0x22): `0x8298fd00` behavior 5 reads
+        // +0x22 next to chara +0x20 into the `0x8298fea0` hit shape (map count +0x35);
+        // `0x829a8a28` rejects a map victim once its per-swing count reaches the limit.
+        let mut p = blade_test_motion();
+        let mut launch = blade_test_launch(None, true);
+        launch.max_map_hits = 2;
+        assert!(p.start_blade(launch));
+        let b = p.blade.as_mut().unwrap();
+        assert!(b.try_hit_prop(11));
+        assert!(!b.try_hit_prop(11), "one map object is hit once per swing");
+        assert!(b.try_hit_prop(22));
+        assert!(!b.try_hit_prop(33), "cap is damage_hit_count_map");
+        assert_eq!(b.hit_props.len(), 2);
     }
 
     #[test]

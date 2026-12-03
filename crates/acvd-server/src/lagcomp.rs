@@ -449,6 +449,7 @@ mod tests {
                 hit_radius: 10.0,
                 blade_radius: 4.0,
                 max_hits,
+                max_map_hits: max_hits,
                 near_hit_only,
                 decay_power: 0.5,
                 decay_recoil: 0.5,
@@ -472,6 +473,7 @@ mod tests {
             downward: false,
             trail_spawned: true,
             hit_entities: Vec::new(),
+            hit_props: Vec::new(),
         }
     }
 

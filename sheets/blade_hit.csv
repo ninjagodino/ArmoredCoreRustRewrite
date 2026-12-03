@@ -5,3 +5,4 @@ b_near_hit_only,BulletBladeSt+0x21,bool,"per bullet row","0x828a3138 copies +0x2
 damage_hit_count_chara,BulletBladeSt+0x1c,u8,"per bullet row","Distinct-character hit cap per swing; 0x828a4518 target loop + 0x828852b8 6-slot records; sim caps distinct targets, never re-hits the same target in one swing"
 decay_power,BulletBladeSt+0x14,rate,"per bullet row","Applied to every distinct target after the first in the same swing (0x828a4518 hit records + damage scaling)"
 decay_recoil,BulletBladeSt+0x18,rate,"per bullet row","Applied to every distinct target after the first in the same swing"
+damage_hit_count_map,BulletBladeSt+0x22,u8,"per bullet row","Distinct-map-object hit cap per swing; 0x8298fd00 behavior 5 reads +0x22 into the 0x8298fea0 hit-shape +0x35, and 0x829a8a28 rejects a map victim once its per-swing count reaches it. All 48 rows author 1/2/3/5 (equal to damage_hit_count_chara)."

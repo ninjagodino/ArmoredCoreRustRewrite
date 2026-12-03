@@ -1454,6 +1454,7 @@ pub fn apply_local_state(ac: &mut SimAc, state: &LocalPlayerState) {
                 hit_radius: 0.0,
                 blade_radius: 0.0,
                 max_hits: 0,
+                max_map_hits: 0,
                 near_hit_only: false,
                 decay_power: 0.0,
                 decay_recoil: 0.0,
@@ -1482,6 +1483,7 @@ pub fn apply_local_state(ac: &mut SimAc, state: &LocalPlayerState) {
             downward: state.blade_flags & 2 != 0,
             trail_spawned: false,
             hit_entities: Vec::new(),
+            hit_props: Vec::new(),
         });
     }
     ac.armament.read_local_state(state);
@@ -1779,6 +1781,7 @@ mod tests {
                 hit_radius,
                 blade_radius,
                 max_hits,
+                max_map_hits: max_hits,
                 near_hit_only,
                 decay_power,
                 decay_recoil,
@@ -1802,6 +1805,7 @@ mod tests {
             downward: false,
             trail_spawned: false,
             hit_entities: Vec::new(),
+            hit_props: Vec::new(),
         }
     }
 

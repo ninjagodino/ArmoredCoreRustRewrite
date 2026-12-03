@@ -1125,6 +1125,8 @@ pub struct BladeSpec {
     pub hit_radius: f32,
     pub blade_radius: f32,
     pub max_hits: u8,
+    /// `BulletBladeSt.damage_hit_count_map` (`+0x22`): distinct map objects per swing.
+    pub max_map_hits: u8,
     pub decay_power: f32,
     pub decay_recoil: f32,
     /// `BulletBladeSt.b_near_hit_only` (`+0x21`): only targets within the 2.0 m near gate.
@@ -2160,6 +2162,7 @@ impl Armament {
                         hit_radius: blade.hit_radius,
                         blade_radius: blade.blade_radius,
                         max_hits: blade.max_hits,
+                        max_map_hits: blade.max_map_hits,
                         near_hit_only: blade.near_hit_only,
                         decay_power: blade.decay_power,
                         decay_recoil: blade.decay_recoil,
@@ -2250,6 +2253,7 @@ impl Armament {
                         hit_radius: blade.hit_radius,
                         blade_radius: blade.blade_radius,
                         max_hits: blade.max_hits,
+                        max_map_hits: blade.max_map_hits,
                         near_hit_only: blade.near_hit_only,
                         decay_power: blade.decay_power,
                         decay_recoil: blade.decay_recoil,
@@ -3287,6 +3291,7 @@ fn flight_or_blade(
             hit_radius: d.hit_radius,
             blade_radius: d.blade_radius,
             max_hits: d.damage_hit_count_chara.max(1),
+            max_map_hits: d.damage_hit_count_map.max(1),
             decay_power: d.decay_power,
             decay_recoil: d.decay_recoil,
             near_hit_only: d.b_near_hit_only != 0,
@@ -4590,6 +4595,20 @@ mod tests {
             GlueStep::Salvo { count: 1, .. }
         ));
         assert_eq!(glue.phase, GluePhase::Spent);
+    }
+
+    // `BulletBladeSt.damage_hit_count_map` (+0x22) is loaded into the blade spec; the
+    // 360 impact dispatcher `0x8298fd00` behavior 5 reads +0x22 and `0x8298fea0`
+    // stores it at +0x35 for the per-map-victim hit gate `0x829a8a28`.
+    #[test]
+    fn blade_spec_reads_damage_hit_count_map() {
+        let row = find(BULLET_BULLETBLADE_BIN, 10063).expect("bulletblade row 10063");
+        let (kind, _, _, blade, _) = flight_or_blade(10063, 0.0, DamageType::Te, 0);
+        assert_eq!(kind, Kind::Blade);
+        let spec = blade.expect("blade spec");
+        assert_eq!(spec.max_hits, 3);
+        assert_eq!(spec.max_map_hits, row.data.damage_hit_count_map.max(1));
+        assert_eq!(spec.max_map_hits, 3);
     }
 
     // `0x828e8218` state-3 flight: row +0x24 AirCP applies drag and row +0x28 Gravity
