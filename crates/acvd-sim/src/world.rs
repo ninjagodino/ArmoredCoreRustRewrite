@@ -997,8 +997,10 @@ impl SimWorld {
     }
 
     /// `bShootable` (+0x04) / `bInterceptable` (+0x07) projectile-vs-projectile
-    /// interception. Missile data currently sets `bInterceptable` on nothing,
-    /// but the rule is kept for interceptor bullet rows.
+    /// interception. `BulletAriseSt.DamagePierce` (+0x11) of the attacker's
+    /// arise row is copied to the actor's damage record (+0x2c5); `0x8298c468`
+    /// returns 0 when it is set, so a piercing hit sphere never starts the
+    /// bullet-vs-bullet collision (`0x8298aeb8` -> `0x8298b5c0`/`0x8298d888`).
     fn step_interceptions(&mut self, _tick: Tick, events: &mut Vec<SimEvent>) {
         let ids: Vec<ProjectileId> = self.missiles.keys().copied().collect();
         let mut doomed: Vec<ProjectileId> = Vec::new();
@@ -1009,7 +1011,7 @@ impl SimWorld {
             let Some(attacker) = self.missiles.get(&attacker_id) else {
                 continue;
             };
-            if !attacker.flight.interceptable {
+            if !attacker.flight.interceptable || attacker.damage_pierce {
                 continue;
             }
             let attacker_team = self.acs.get(&attacker.owner).map(|ac| ac.team);
@@ -1635,6 +1637,59 @@ mod tests {
         assert!(hit, "a slow round is stepped forward into the target");
         let target = world.acs.get(&NetId(2)).unwrap();
         assert!(target.ap < target.max_ap);
+    }
+
+    #[test]
+    fn piercing_interceptor_skips_projectile_collision() {
+        let mut world = SimWorld::new();
+        world.insert(SimAc::new(NetId(1), loadout(), Vec3::ZERO, 0.0, 0));
+        world.insert(SimAc::new(NetId(2), loadout(), Vec3::ZERO, 0.0, 1));
+        let build = |id: u32, owner: NetId, seed: u8| {
+            let mut missile = weapons::missile_from_bullet_id(
+                20020,
+                ProjectileId(id),
+                owner,
+                WeaponSlot::RightHand,
+                Vec3::ZERO,
+                Vec3::NEG_Z,
+                None,
+                seed,
+                0,
+                1,
+            )
+            .expect("missile 20020");
+            missile.flight.interceptable = true;
+            missile.flight.shootable = true;
+            missile
+        };
+
+        // `0x8298c468` returns 0 when the attacker's actor +0x2c5
+        // (`BulletAriseSt.DamagePierce` +0x11) is nonzero, so no collision starts.
+        let mut piercing = build(1, NetId(1), 0);
+        piercing.damage_pierce = true;
+        world.missiles.insert(piercing.id, piercing);
+        let mut victim = build(2, NetId(2), 1);
+        victim.flight.interceptable = false;
+        world.missiles.insert(victim.id, victim);
+        let mut events = Vec::new();
+        world.step_interceptions(Tick(0), &mut events);
+        assert_eq!(
+            world.missiles.len(),
+            2,
+            "piercing attacker must not intercept"
+        );
+
+        // With DamagePierce 0 the same overlap removes both projectiles.
+        world.missiles.clear();
+        let mut plain = build(3, NetId(1), 0);
+        plain.damage_pierce = false;
+        world.missiles.insert(plain.id, plain);
+        let mut victim = build(4, NetId(2), 1);
+        victim.flight.interceptable = false;
+        world.missiles.insert(victim.id, victim);
+        let mut events = Vec::new();
+        world.step_interceptions(Tick(0), &mut events);
+        assert!(world.missiles.is_empty(), "pierce=0 allows the hit");
     }
 
     #[test]

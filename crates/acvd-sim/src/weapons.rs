@@ -1238,6 +1238,12 @@ pub struct Gun {
     pub damage_type: DamageType,
     pub damage_power: f32,
     pub damage_recoil: f32,
+    /// `BulletAriseSt.DamagePierce` (+0x11) of the equipped weapon's `arise_id`
+    /// (category-11 +0x144). `0x829c1220` stores it at wrapper +0x21,
+    /// `0x8298f1f8` at spawn +0x3d, `0x8298c868` at actor +0x2c5; `0x8298c468`
+    /// returns 0 when it is set, so the hit sphere skips bullet-vs-bullet
+    /// collision in `0x8298aeb8` / `0x8298b5c0` / `0x8298d888`.
+    pub damage_pierce: bool,
     pub en_drain: f32,
     pub decay: RangeDecay,
     pub fx: Fx,
@@ -2210,6 +2216,9 @@ pub struct Missile {
     pub damage_type: DamageType,
     pub damage_power: f32,
     pub damage_recoil: f32,
+    /// Copied from the weapon's `BulletAriseSt.DamagePierce`; gates this
+    /// projectile as an interceptor (`0x8298c468` returns 0 when set).
+    pub damage_pierce: bool,
     pub target: Option<NetId>,
     pub age_frames: f32,
     pub ignited: bool,
@@ -2301,6 +2310,7 @@ impl Missile {
             damage_type: gun.damage_type,
             damage_power: gun.damage_power,
             damage_recoil: gun.damage_recoil,
+            damage_pierce: gun.damage_pierce,
             target: shot.target,
             age_frames: 0.0,
             ignited: false,
@@ -2736,6 +2746,7 @@ fn silent() -> Gun {
         damage_type: DamageType::Ke,
         damage_power: 0.0,
         damage_recoil: 0.0,
+        damage_pierce: false,
         en_drain: 0.0,
         decay: RangeDecay::default(),
         fx: Fx::default(),
@@ -2848,6 +2859,8 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
         damage_type,
         damage_power: part_field(id, category, "damage_power"),
         damage_recoil: part_field(id, category, "damage_recoil"),
+        damage_pierce: category == 11
+            && arise_damage_pierce(part_field(id, category, "arise_id") as u32),
         en_drain: part_field(id, category, "en_drain"),
         decay: RangeDecay {
             no_decay_range: part_field(id, category, "no_decay_range"),
@@ -3037,6 +3050,16 @@ fn fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
         delete_fx: row.delete_sfx_id.into(),
     };
     (fx, hit_se)
+}
+
+/// `BulletAriseSt.DamagePierce` (+0x11). The fire path copies the whole arise
+/// row through `0x829c1220` into the 0x34-byte wrapper (byte 1 of the +0x20
+/// damage word), `0x8298f1f8` into spawn +0x3d, and `0x8298c868` into the
+/// bullet actor at +0x2c5. `0x8298c468` returns 0 when +0x2c5 is nonzero, so
+/// the hit sphere skips bullet-vs-bullet collision in `0x8298aeb8` /
+/// `0x8298b5c0` / `0x8298d888`.
+pub fn arise_damage_pierce(arise_id: u32) -> bool {
+    find(BULLET_BULLETARISE_BIN, arise_id).is_some_and(|r| r.data.damage_pierce != 0)
 }
 
 /// Resolves an OW secondary blast row; shared with loadout tooling/tests.
@@ -3992,6 +4015,33 @@ mod tests {
             assert!(tick <= blast.explosion_frames());
             assert!((scale - blast.explosion_scale_at(tick)).abs() < 1e-6);
         }
+    }
+
+    // `BulletAriseSt.DamagePierce` (+0x11) is carried into the 0x34-byte arise
+    // wrapper at +0x21 by `0x829c1220` (byte 1 of the +0x20 damage word), then
+    // `0x8298f1f8` copies it to spawn +0x3d and `0x8298c868` to actor +0x2c5.
+    // `0x8298c468` returns 0 when +0x2c5 is nonzero, so the hit sphere skips
+    // bullet-vs-bullet collision (`0x8298aeb8` -> `0x8298b5c0` / `0x8298d888`).
+    #[test]
+    fn arise_damage_pierce_reads_the_bullet_arise_column() {
+        let pierced = BULLET_BULLETARISE_BIN
+            .iter()
+            .find(|r| r.data.damage_pierce != 0)
+            .expect("arise row with DamagePierce");
+        assert!(arise_damage_pierce(pierced.id));
+        let plain = BULLET_BULLETARISE_BIN
+            .iter()
+            .find(|r| r.data.damage_pierce == 0)
+            .expect("arise row without DamagePierce");
+        assert!(!arise_damage_pierce(plain.id));
+        // Category-11 `arise_id` (+0x144) is the fire-path wrapper row: the Huge
+        // Cannon (part 610) points at arise 99615, whose DamagePierce is 1.
+        let arise = part_field(610, 11, "arise_id") as u32;
+        assert_eq!(arise, 99615);
+        assert!(arise_damage_pierce(arise));
+        assert!(gun_from_category(610, 11, 1).damage_pierce);
+        // A category-10 gun has no category-11 arise row.
+        assert!(!gun(1720).damage_pierce);
     }
 
     // `0x8298f7b0` behavior-4 case at `0x8298f90c` reads FlashRange (+0x30) / FlashTime
