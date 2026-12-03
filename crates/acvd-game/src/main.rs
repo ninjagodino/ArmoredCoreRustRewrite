@@ -973,6 +973,13 @@ fn main() {
     )
     .add_systems(
         Update,
+        weapons::start_flight_loops
+            .run_if(in_active_sortie)
+            .run_if(net::solo_play)
+            .after(weapons::fire),
+    )
+    .add_systems(
+        Update,
         (
             hud::layout.run_if(in_sortie),
             (

@@ -913,6 +913,51 @@ pub fn shot(
     }
 }
 
+/// The CCM audible-range class carried by a weapon cue. The 360 copies
+/// `acweaponsoundparam.se_range_type` (+0x12) into `AcSfxCtrl +0x752`, loads it at `0x82893624`
+/// and writes it to the event at `0x828345dc`; `0x82835030` forwards it to the engine
+/// (`0x82b88a78` -> `0x82b5a2a8`). The rewrite keeps it on the spawned voice so the authored
+/// FEV rolloff can be class-filtered without guessing an attenuation scalar.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CueRange(pub u8);
+
+/// One weapon cue at `at` with its `se_range_type` class attached to every spawned voice.
+pub fn shot_ranged(
+    commands: &mut Commands,
+    cues: &mut Cues,
+    assets: &mut Assets<AudioSource>,
+    id: i16,
+    at: Vec3,
+    range_type: u8,
+) {
+    if id > 0 {
+        let voices = cues.play_at_position(commands, assets, &format!("w{id:08}"), false, at);
+        for voice in voices {
+            commands.entity(voice).insert(CueRange(range_type));
+        }
+    }
+}
+
+/// Starts one looping weapon cue at `at` and returns its voice entities. Callers that attach
+/// the voices as children of the projectile get automatic cleanup when it despawns.
+pub fn loop_shot(
+    commands: &mut Commands,
+    cues: &mut Cues,
+    assets: &mut Assets<AudioSource>,
+    id: i16,
+    at: Vec3,
+    range_type: u8,
+) -> Vec<Entity> {
+    if id <= 0 {
+        return Vec::new();
+    }
+    let voices = cues.play_at_position(commands, assets, &format!("w{id:08}"), true, at);
+    for voice in &voices {
+        commands.entity(*voice).insert(CueRange(range_type));
+    }
+    voices
+}
+
 /// Plays a named one-shot cue (e.g. `w00009224` bullet hit, `w00009600` explosion,
 /// `c00000089` AC death) at a non-positional listener (UI, menu, voice).
 pub fn cue(commands: &mut Commands, cues: &mut Cues, assets: &mut Assets<AudioSource>, name: &str) {

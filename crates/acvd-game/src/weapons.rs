@@ -795,6 +795,26 @@ pub struct Gun {
     pub fx: Fx,
     /// `acweaponsoundparam.shoot`. `≤ 0` plays nothing.
     pub shoot: i16,
+    /// `acweaponsoundparam.reload` (+0x2): reload `w%08d` cue, played `reload_frame` ticks in.
+    pub reload: i16,
+    /// `acweaponsoundparam.magazine_reload` (+0x4): empty-magazine reload cue fallback.
+    pub magazine_reload: i16,
+    /// `acweaponsoundparam.reload_frame` (+0x6): 60 Hz frames before the reload cue.
+    pub reload_frame: i16,
+    /// `acweaponsoundparam.charged` (+0xA): one-shot when charge reaches full.
+    pub charged: i16,
+    /// `acweaponsoundparam.fly_loop` (+0xC): projectile/missile flight loop cue.
+    pub fly_loop: i16,
+    /// `acweaponsoundparam.after_accel_follow` (+0x10): missile boost-ignition cue.
+    pub after_accel_follow: i16,
+    /// `acweaponsoundparam.se_range_type` (+0x12): CCM audible-range class (1..=4).
+    pub se_range_type: u8,
+    /// 60 Hz ticks left before the scheduled reload cue; negative means none.
+    pub reload_cue_delay: f32,
+    /// Cue id chosen for the current reload (`reload` or `magazine_reload`).
+    pub reload_cue: i16,
+    /// Latch so `charged` fires once per full charge.
+    pub charged_played: bool,
     /// `bullethitseparam` ricochet / effective hit sound cue ids (`w%08d` in `acv2_se_bombs.fev`).
     pub hit_se: HitSe,
     /// Ready weapon (`ready_position`). Holding fire plays the body stance before the shot.
@@ -857,6 +877,50 @@ impl Gun {
         if self.kind != Kind::Skip && self.reload_time > 0.0 {
             self.reload_time *= reload_multiplier(ctrl, self.reload_stab_factor, self.stance);
         }
+    }
+
+    /// Starts the post-shot reload and schedules `reload` / `magazine_reload` at
+    /// `reload_frame` 60 Hz ticks (`0x82893ec0` reads the cue block; `0x82893624` loads
+    /// `se_range_type` from +0x752 and forwards it to the CCM event).
+    pub fn start_reload(&mut self) {
+        self.cooldown = self.reload_time.max(1.0);
+        let empty = self.remaining == 0;
+        self.reload_cue = if empty && self.magazine_reload > 0 {
+            self.magazine_reload
+        } else {
+            self.reload
+        };
+        self.reload_cue_delay = if self.reload_cue > 0 {
+            self.reload_frame.max(0) as f32
+        } else {
+            -1.0
+        };
+    }
+
+    /// Ticks the scheduled reload cue. Returns the cue id on the frame it is due.
+    pub fn tick_reload_cue(&mut self, frames: f32) -> Option<i16> {
+        if self.reload_cue_delay < 0.0 {
+            return None;
+        }
+        self.reload_cue_delay -= frames;
+        if self.reload_cue_delay > 0.0 {
+            return None;
+        }
+        self.reload_cue_delay = -1.0;
+        (self.reload_cue > 0).then_some(self.reload_cue)
+    }
+
+    /// Emits `charged` once when a charge weapon reaches full charge.
+    pub fn tick_charged_cue(&mut self) -> Option<i16> {
+        if self.fire_mode != FireMode::Charge
+            || self.charge_time <= 0.0
+            || self.charged_played
+            || self.charge_ticks < self.charge_time
+        {
+            return None;
+        }
+        self.charged_played = true;
+        (self.charged > 0).then_some(self.charged)
     }
 
     /// Effective `(damage_power, damage_recoil)` at flight distance `dist` in metres
@@ -1235,6 +1299,10 @@ pub struct Projectile {
     hit: i32,
     map_hit: Option<&'static BullethitParamSt>,
     hit_se: HitSe,
+    /// `acweaponsoundparam.fly_loop` (+0xC): looping flight cue started on spawn.
+    pub fly_loop: i16,
+    /// `acweaponsoundparam.se_range_type` (+0x12): CCM audible-range class.
+    pub se_range_type: u8,
     pub blast: Option<ImpactBlast>,
 }
 
@@ -1261,6 +1329,8 @@ impl Projectile {
             hit: gun.fx.hit,
             map_hit: gun.fx.hit_row,
             hit_se: gun.hit_se,
+            fly_loop: gun.fly_loop,
+            se_range_type: gun.se_range_type,
             blast: None,
         }
     }
@@ -1359,6 +1429,12 @@ pub struct Missile {
     pub delete_fx: i32,
     pub after_accel_fx: i32,
     pub hit_se: HitSe,
+    /// `acweaponsoundparam.fly_loop` (+0xC): looping flight cue started on spawn.
+    pub fly_loop: i16,
+    /// `acweaponsoundparam.after_accel_follow` (+0x10): played at boost ignition.
+    pub after_accel_follow: i16,
+    /// `acweaponsoundparam.se_range_type` (+0x12): CCM audible-range class.
+    pub se_range_type: u8,
     /// Recursion depth for sub-munition splitting (`0` for parent, `1` for spawned children).
     pub split_depth: u8,
     pub blast: Option<ImpactBlast>,
@@ -1420,6 +1496,9 @@ impl Missile {
             delete_fx: gun.fx.delete_fx,
             after_accel_fx: gun.fx.after_accel,
             hit_se: gun.hit_se,
+            fly_loop: gun.fly_loop,
+            after_accel_follow: gun.after_accel_follow,
+            se_range_type: gun.se_range_type,
             split_depth: 0,
             blast: None,
         }
@@ -1562,6 +1641,9 @@ impl Missile {
                             delete_fx: child_fx.delete_fx,
                             after_accel_fx: child_fx.after_accel,
                             hit_se: child_hit_se,
+                            fly_loop: self.fly_loop,
+                            after_accel_follow: self.after_accel_follow,
+                            se_range_type: self.se_range_type,
                             split_depth: self.split_depth + 1,
                             blast: None,
                         }),
@@ -1591,6 +1673,8 @@ impl Missile {
                                 hit: child_fx.hit,
                                 map_hit: child_fx.hit_row,
                                 hit_se: child_hit_se,
+                                fly_loop: self.fly_loop,
+                                se_range_type: self.se_range_type,
                                 blast: None,
                             },
                             kind,
@@ -1992,6 +2076,59 @@ pub(crate) struct Speaker<'w> {
     sources: ResMut<'w, Assets<AudioSource>>,
 }
 
+/// Starts `acweaponsoundparam.fly_loop` (+0xC) for each new projectile/missile. The 360
+/// `0x82891ce8` selects +0xC (fly), +0xE (after accel) or +0x10 (after accel follow) from the
+/// thrust sign; the follow cue is played at `just_ignited` and this loop covers the flight.
+/// Voices are parented to the round, so `despawn` removes them with it.
+pub(crate) fn start_flight_loops(
+    mut commands: Commands,
+    mut speaker: Speaker,
+    projectiles: Query<(Entity, &Projectile, &Transform), Added<Projectile>>,
+    missiles: Query<(Entity, &Missile, &Transform), Added<Missile>>,
+) {
+    for (entity, projectile, transform) in &projectiles {
+        attach_flight_loop(
+            &mut commands,
+            &mut speaker,
+            entity,
+            projectile.fly_loop,
+            transform.translation,
+            projectile.se_range_type,
+        );
+    }
+    for (entity, missile, transform) in &missiles {
+        attach_flight_loop(
+            &mut commands,
+            &mut speaker,
+            entity,
+            missile.fly_loop,
+            transform.translation,
+            missile.se_range_type,
+        );
+    }
+}
+
+fn attach_flight_loop(
+    commands: &mut Commands,
+    speaker: &mut Speaker,
+    owner: Entity,
+    cue: i16,
+    at: Vec3,
+    range_type: u8,
+) {
+    let voices = sound::loop_shot(
+        commands,
+        &mut speaker.cues,
+        &mut speaker.sources,
+        cue,
+        at,
+        range_type,
+    );
+    for voice in voices {
+        commands.entity(voice).insert(ChildOf(owner));
+    }
+}
+
 /// The body clip and the weapon players. Grouped so `fire` stays within Bevy's parameter limit.
 #[derive(SystemParam)]
 pub(crate) struct Body<'w> {
@@ -2262,6 +2399,16 @@ pub fn fire(
 
         if arm_engaged {
             arms.weapon_arm_gun.cooldown = (arms.weapon_arm_gun.cooldown - frames).max(0.0);
+            if let Some(cue) = arms.weapon_arm_gun.tick_reload_cue(frames) {
+                sound::shot_ranged(
+                    &mut commands,
+                    &mut speaker.cues,
+                    &mut speaker.sources,
+                    cue,
+                    fallback_origin,
+                    arms.weapon_arm_gun.se_range_type,
+                );
+            }
             if arms.weapon_arm_gun.kind == Kind::Blade {
                 let gun = &mut arms.weapon_arm_gun;
                 if let Some(blade) = gun.blade {
@@ -2307,7 +2454,7 @@ pub fn fire(
                             if !blade.infinite_ammo {
                                 gun.remaining = gun.remaining.saturating_sub(1);
                             }
-                            gun.cooldown = gun.reload_time.max(1.0);
+                            gun.start_reload();
                             if let Some(status) = status.as_deref_mut() {
                                 status.en = pilot.en;
                                 status.en_max = pilot.en_max;
@@ -2362,7 +2509,7 @@ pub fn fire(
                         wa_fired = true;
                         arms.arm_salvo_timer = 0.0;
                         arms.arm_salvo_index = 0;
-                        arms.weapon_arm_gun.cooldown = arms.weapon_arm_gun.reload_time.max(1.0);
+                        arms.weapon_arm_gun.start_reload();
                     }
                 }
                 if !arms.arm_salvo.is_empty() {
@@ -2487,7 +2634,7 @@ pub fn fire(
                     }
                     let shots = (gun.burst_count.max(1) as usize).min(gun.remaining as usize);
                     gun.remaining = gun.remaining.saturating_sub(shots as u16);
-                    gun.cooldown = gun.reload_time.max(1.0);
+                    gun.start_reload();
                     sound::shot(
                         &mut commands,
                         &mut speaker.cues,
@@ -2637,6 +2784,16 @@ pub fn fire(
             .iter()
             .find(|(h, _)| h.hand == hand)
             .map_or(ac_tf.translation, |(_, t)| t.translation());
+        if let Some(cue) = gun.tick_reload_cue(dt * TICK_RATE) {
+            sound::shot_ranged(
+                &mut commands,
+                &mut speaker.cues,
+                &mut speaker.sources,
+                cue,
+                origin,
+                gun.se_range_type,
+            );
+        }
         if gun.kind == Kind::Blade {
             let Some(blade) = gun.blade else { continue };
             let has_ammo = blade.infinite_ammo || gun.remaining > 0;
@@ -2677,7 +2834,7 @@ pub fn fire(
                     if !blade.infinite_ammo {
                         gun.remaining = gun.remaining.saturating_sub(1);
                     }
-                    gun.cooldown = gun.reload_time.max(1.0);
+                    gun.start_reload();
                     if let Some(status) = status.as_deref_mut() {
                         status.en = pilot.en;
                         status.en_max = pilot.en_max;
@@ -2743,6 +2900,22 @@ pub fn fire(
             stance_ready
         };
         let action = gun.step_trigger(want[i], can, clip_ready, frames);
+        if let Some(cue) = gun.tick_charged_cue() {
+            sound::shot_ranged(
+                &mut commands,
+                &mut speaker.cues,
+                &mut speaker.sources,
+                cue,
+                origin,
+                gun.se_range_type,
+            );
+        }
+        if matches!(
+            action,
+            TriggerAction::StartCharge | TriggerAction::Fire { .. }
+        ) {
+            gun.charged_played = false;
+        }
         let (power_scale, pellets) = match action {
             TriggerAction::None => continue,
             TriggerAction::StartCharge => {
@@ -2782,7 +2955,7 @@ pub fn fire(
         gun.remaining = gun.remaining.saturating_sub(1);
         // Sequential bursts set full `reload_time` after the final round in the burst.
         if gun.burst_remaining == 0 {
-            gun.cooldown = gun.reload_time.max(1.0);
+            gun.start_reload();
         }
         sound::shot(
             &mut commands,
@@ -2887,6 +3060,16 @@ pub fn fire(
 
     // Shoulder unit firing & multi-lock missile salvo (`0x82858638`, manual.fmg R1).
     arms.shoulder.cooldown = (arms.shoulder.cooldown - frames).max(0.0);
+    if let Some(cue) = arms.shoulder.tick_reload_cue(frames) {
+        sound::shot_ranged(
+            &mut commands,
+            &mut speaker.cues,
+            &mut speaker.sources,
+            cue,
+            ac_tf.translation + Vec3::Y * 4.5,
+            arms.shoulder.se_range_type,
+        );
+    }
     if arms.salvo.is_empty()
         && want_shoulder
         && arms.shoulder.kind != Kind::Skip
@@ -2921,7 +3104,7 @@ pub fn fire(
         if !arms.salvo.is_empty() {
             arms.salvo_timer = 0.0;
             arms.salvo_index = 0;
-            arms.shoulder.cooldown = arms.shoulder.reload_time.max(1.0);
+            arms.shoulder.start_reload();
         }
     }
     if !arms.salvo.is_empty() {
@@ -3381,6 +3564,16 @@ pub fn step_overed_weapon(
                     "c00000024",
                     ac_tf.translation,
                 );
+                if ow.spec.gun.charged > 0 {
+                    sound::shot_ranged(
+                        &mut commands,
+                        &mut speaker.cues,
+                        &mut speaker.sources,
+                        ow.spec.gun.charged,
+                        ac_tf.translation,
+                        ow.spec.gun.se_range_type,
+                    );
+                }
                 info!(
                     "OW {} CHARGE COMPLETE — release trigger to unleash!",
                     ow.spec.part_id
@@ -3852,6 +4045,16 @@ pub fn step_missiles(
             commands
                 .entity(e)
                 .with_child((Sfx::new(missile.after_accel_fx), Transform::default()));
+        }
+        if just_ignited && missile.after_accel_follow > 0 {
+            sound::shot_ranged(
+                &mut commands,
+                &mut speaker.cues,
+                &mut speaker.sources,
+                missile.after_accel_follow,
+                prev,
+                missile.se_range_type,
+            );
         }
         let next = prev + delta;
 
@@ -4602,6 +4805,16 @@ pub(crate) fn silent() -> Gun {
         decay: RangeDecay::default(),
         fx: Fx::default(),
         shoot: 0,
+        reload: 0,
+        magazine_reload: 0,
+        reload_frame: 0,
+        charged: 0,
+        fly_loop: 0,
+        after_accel_follow: 0,
+        se_range_type: 0,
+        reload_cue_delay: -1.0,
+        reload_cue: 0,
+        charged_played: false,
         hit_se: HitSe::default(),
         stance: false,
         sniper: false,
@@ -4634,6 +4847,7 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
         flight_or_blade(bullet_id, init_speed, damage_type, magazine);
     let hit_id = part_field(id, category, "hit_id") as u32;
     let (fx, hit_se) = fx_and_hit_se_for(hit_id);
+    let sound = weapon_sound_row(hit_id);
     let is_missile = part_field(id, category, "is_missile") == 1.0;
     let base_burst = (part_field(id, category, "burst_count") as u8).max(1);
     let burst_count = if category == 12 {
@@ -4711,7 +4925,17 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
             min_power_rate: part_field(id, category, "min_power_rate"),
         },
         fx,
-        shoot: shoot_of_hit(hit_id),
+        shoot: sound.map_or(DEFAULT_SHOOT, |s| s.shoot),
+        reload: sound.map_or(0, |s| s.reload),
+        magazine_reload: sound.map_or(0, |s| s.magazine_reload),
+        reload_frame: sound.map_or(0, |s| s.reload_frame),
+        charged: sound.map_or(0, |s| s.charged),
+        fly_loop: sound.map_or(0, |s| s.fly_loop),
+        after_accel_follow: sound.map_or(0, |s| s.after_accel_follow),
+        se_range_type: sound.map_or(0, |s| s.se_range_type),
+        reload_cue_delay: -1.0,
+        reload_cue: 0,
+        charged_played: false,
         hit_se,
         stance: category == 10 && part_field(id, 10, "ready_position") != 0.0,
         sniper: category == 10 && part_field(id, 10, "weapon_kind") == 5.0,
@@ -4810,6 +5034,7 @@ fn enemy_gun_from_record(data: &[u8]) -> Gun {
         return silent();
     }
     let (fx, hit_se) = enemy_fx_and_hit_se_for(hit_id);
+    let sound = enemy_weapon_sound_row(hit_id);
     let is_missile = be.u8(308).unwrap_or(0) == 1 || kind == Kind::Missile;
     let magazine = be.u16(374).unwrap_or(9999).max(1);
     let burst_count = be.u8(337).unwrap_or(1).max(1);
@@ -4841,7 +5066,17 @@ fn enemy_gun_from_record(data: &[u8]) -> Gun {
             min_power_rate: be.u8(383).unwrap_or(100) as f32,
         },
         fx,
-        shoot: enemy_shoot_of_hit(hit_id),
+        shoot: sound.map_or(DEFAULT_SHOOT, |s| s.shoot),
+        reload: sound.map_or(0, |s| s.reload),
+        magazine_reload: sound.map_or(0, |s| s.magazine_reload),
+        reload_frame: sound.map_or(0, |s| s.reload_frame),
+        charged: sound.map_or(0, |s| s.charged),
+        fly_loop: sound.map_or(0, |s| s.fly_loop),
+        after_accel_follow: sound.map_or(0, |s| s.after_accel_follow),
+        se_range_type: sound.map_or(0, |s| s.se_range_type),
+        reload_cue_delay: -1.0,
+        reload_cue: 0,
+        charged_played: false,
         hit_se,
         stance: false,
         sniper: false,
@@ -4859,11 +5094,12 @@ fn enemy_gun_from_record(data: &[u8]) -> Gun {
     }
 }
 
-fn enemy_shoot_of_hit(hit_id: u32) -> i16 {
+fn enemy_weapon_sound_row(
+    hit_id: u32,
+) -> Option<&'static acvd_data::generated::sound::WeaponsoundParamSt> {
     find(PARAM_ENEMYWEAPONSOUNDPARAM_BIN, hit_id)
         .or_else(|| find(PARAM_ACWEAPONSOUNDPARAM_BIN, hit_id))
-        .map(|r| r.data.shoot)
-        .unwrap_or(DEFAULT_SHOOT)
+        .map(|r| &r.data)
 }
 
 fn enemy_fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
@@ -4981,10 +5217,11 @@ fn enemy_flight(id: u32, init_speed: f32) -> (Kind, Flight, Option<MissileFlight
     (Kind::Skip, Flight::default(), None, init_speed)
 }
 
-fn shoot_of_hit(hit_id: u32) -> i16 {
-    find(PARAM_ACWEAPONSOUNDPARAM_BIN, hit_id)
-        .map(|r| r.data.shoot)
-        .unwrap_or(DEFAULT_SHOOT)
+/// `WEAPONSOUND_PARAM_ST` row (`0x82892790` -> ParamFile 0x15). The 360 controller
+/// `0x82893ec0` reads the cue halfwords at +0x2/+0x4/+0x6/+0xA/+0xC/+0xE/+0x10 and
+/// `0x82893624` reads `se_range_type` at +0x12.
+fn weapon_sound_row(hit_id: u32) -> Option<&'static acvd_data::generated::sound::WeaponsoundParamSt> {
+    find(PARAM_ACWEAPONSOUNDPARAM_BIN, hit_id).map(|r| &r.data)
 }
 
 fn charge_of_hit(hit_id: u32) -> i16 {
@@ -7470,7 +7707,70 @@ mod tests {
             .expect("part 1720 hit_id has an acweaponsoundparam row");
         assert_eq!(g.shoot, row.data.shoot);
         assert!(g.shoot > 0, "rifle shoot cue");
+        assert_eq!(g.reload, row.data.reload);
+        assert_eq!(g.magazine_reload, row.data.magazine_reload);
+        assert_eq!(g.reload_frame, row.data.reload_frame);
+        assert_eq!(g.charged, row.data.charged);
+        assert_eq!(g.fly_loop, row.data.fly_loop);
+        assert_eq!(g.after_accel_follow, row.data.after_accel_follow);
+        assert_eq!(g.se_range_type, row.data.se_range_type);
         assert_eq!(g.en_drain, 0.0, "kinetic rifle has zero EN drain");
+    }
+
+    #[test]
+    fn reload_cue_waits_reload_frame_and_uses_magazine_variant() {
+        // `0x82893ec0` reads the reload cue halfwords; the frame delay is
+        // `acweaponsoundparam.reload_frame` (+0x6) at 60 Hz.
+        let mut g = gun(1720);
+        g.reload = 101;
+        g.magazine_reload = 28;
+        g.reload_frame = 3;
+        g.reload_time = 60.0;
+        g.remaining = 0;
+        g.start_reload();
+        assert_eq!(g.reload_cue, 28, "empty magazine uses magazine_reload");
+        assert_eq!(g.reload_cue_delay, 3.0);
+        assert_eq!(g.tick_reload_cue(2.0), None);
+        assert_eq!(g.tick_reload_cue(1.0), Some(28));
+        assert_eq!(g.tick_reload_cue(1.0), None);
+
+        g.remaining = 1;
+        g.start_reload();
+        assert_eq!(g.reload_cue, 101, "partial magazine uses reload");
+    }
+
+    #[test]
+    fn charged_cue_fires_once_at_full_charge() {
+        // `acweaponsoundparam.charged` (+0xA) is the full-charge one-shot.
+        let mut g = gun(1720);
+        g.fire_mode = FireMode::Charge;
+        g.charge_time = 60.0;
+        g.charged = 5601;
+        g.charge_ticks = 59.0;
+        assert_eq!(g.tick_charged_cue(), None);
+        g.charge_ticks = 60.0;
+        assert_eq!(g.tick_charged_cue(), Some(5601));
+        assert_eq!(g.tick_charged_cue(), None);
+        g.charged_played = false;
+        g.charge_ticks = 0.0;
+        assert_eq!(g.tick_charged_cue(), None);
+    }
+
+    #[test]
+    fn missiles_carry_flight_loop_and_after_accel_follow_cues() {
+        // `0x82891ce8` selects +0xC/+0xE/+0x10 from the live sound block.
+        let mut g = shoulder_gun(1010, 1);
+        assert!(g.is_missile);
+        g.fly_loop = 8007;
+        g.after_accel_follow = 8088;
+        g.se_range_type = 4;
+        let m = Missile::from_gun(&g, Vec3::NEG_Z, None);
+        assert_eq!(m.fly_loop, 8007);
+        assert_eq!(m.after_accel_follow, 8088);
+        assert_eq!(m.se_range_type, 4);
+        let p = Projectile::from_gun(&g, Vec3::NEG_Z);
+        assert_eq!(p.fly_loop, 8007);
+        assert_eq!(p.se_range_type, 4);
     }
 
     #[test]

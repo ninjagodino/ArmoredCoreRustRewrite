@@ -20,7 +20,7 @@ use acvd_data::generated::bullet::{
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::enemy::EnemyWeaponSt;
 use acvd_data::generated::sfx::PARAM_ACWEAPONSFXPARAM_BIN;
-use acvd_data::generated::sound::PARAM_ACWEAPONSOUNDPARAM_BIN;
+use acvd_data::generated::sound::{WeaponsoundParamSt, PARAM_ACWEAPONSOUNDPARAM_BIN};
 use acvd_data::{find, part_field};
 use glam::{Quat, Vec2, Vec3};
 
@@ -49,6 +49,15 @@ pub const MAX_LIFE: f32 = 5.0;
 /// Shoot id written when a weapon has no `acweaponsoundparam` row (`0x82891e18`).
 pub const DEFAULT_SHOOT: i16 = 0x12B;
 const KMH_PER_MS: f32 = 3.6;
+
+/// `WEAPONSOUND_PARAM_ST` row for a category-10 `hit_id` (`0x82892790` loads it through
+/// `ParamFile` id 0x15; `0x82891e68` copies the cue halfwords). The non-shoot cues are the
+/// 16-bit `w%08d` ids: `reload`/`magazine_reload` at +0x2/+0x4, `reload_frame` at +0x6,
+/// `charged` at +0xA, `fly_loop` at +0xC, `after_accel_follow` at +0x10 and `se_range_type`
+/// (the CCM audible-range class) at +0x12.
+pub fn weapon_sound_row(hit_id: u32) -> Option<&'static WeaponsoundParamSt> {
+    find(PARAM_ACWEAPONSOUNDPARAM_BIN, hit_id).map(|row| &row.data)
+}
 
 /// Hand order used by the wire `weapon_slot` byte and the rack arrays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1233,6 +1242,20 @@ pub struct Gun {
     pub decay: RangeDecay,
     pub fx: Fx,
     pub shoot: i16,
+    /// `acweaponsoundparam.reload` (`+0x2`); `w%08d` cue, `<= 0` silent.
+    pub reload: i16,
+    /// `acweaponsoundparam.magazine_reload` (`+0x4`); used when the magazine runs dry.
+    pub magazine_reload: i16,
+    /// `acweaponsoundparam.reload_frame` (`+0x6`); 60 Hz frames before the reload cue.
+    pub reload_frame: i16,
+    /// `acweaponsoundparam.charged` (`+0xA`); emitted once when charge reaches full.
+    pub charged: i16,
+    /// `acweaponsoundparam.fly_loop` (`+0xC`); flight loop for projectiles/missiles.
+    pub fly_loop: i16,
+    /// `acweaponsoundparam.after_accel_follow` (`+0x10`); missile boost-ignition cue.
+    pub after_accel_follow: i16,
+    /// `acweaponsoundparam.se_range_type` (`+0x12`); CCM audible-range class (1..=4).
+    pub se_range_type: u8,
     pub hit_se: HitSe,
     pub stance: bool,
     pub sniper: bool,
@@ -2717,6 +2740,13 @@ fn silent() -> Gun {
         decay: RangeDecay::default(),
         fx: Fx::default(),
         shoot: 0,
+        reload: 0,
+        magazine_reload: 0,
+        reload_frame: 0,
+        charged: 0,
+        fly_loop: 0,
+        after_accel_follow: 0,
+        se_range_type: 0,
         hit_se: HitSe::default(),
         stance: false,
         sniper: false,
@@ -2753,6 +2783,7 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
         flight_or_blade(bullet_id, init_speed, damage_type, magazine);
     let hit_id = part_field(id, category, "hit_id") as u32;
     let (fx, hit_se) = fx_and_hit_se_for(hit_id);
+    let sound = weapon_sound_row(hit_id);
     let is_missile = part_field(id, category, "is_missile") == 1.0 || kind == Kind::Missile;
     let base_burst = (part_field(id, category, "burst_count") as u8).max(1);
     let burst_count = if category == 12 {
@@ -2825,9 +2856,14 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
             min_power_rate: part_field(id, category, "min_power_rate"),
         },
         fx,
-        shoot: find(PARAM_ACWEAPONSOUNDPARAM_BIN, hit_id)
-            .map(|r| r.data.shoot)
-            .unwrap_or(DEFAULT_SHOOT),
+        shoot: sound.map_or(DEFAULT_SHOOT, |s| s.shoot),
+        reload: sound.map_or(0, |s| s.reload),
+        magazine_reload: sound.map_or(0, |s| s.magazine_reload),
+        reload_frame: sound.map_or(0, |s| s.reload_frame),
+        charged: sound.map_or(0, |s| s.charged),
+        fly_loop: sound.map_or(0, |s| s.fly_loop),
+        after_accel_follow: sound.map_or(0, |s| s.after_accel_follow),
+        se_range_type: sound.map_or(0, |s| s.se_range_type),
         hit_se,
         stance: category == 10 && part_field(id, 10, "ready_position") != 0.0,
         sniper: category == 10 && part_field(id, 10, "weapon_kind") == 5.0,
@@ -3122,6 +3158,38 @@ mod tests {
     use crate::stats;
     use acvd_data::find;
     use acvd_data::generated::enemy::ENEMY_ENEMYWEAPON_BIN;
+
+    #[test]
+    fn weapon_sound_cues_match_the_360_row() {
+        // `WEAPONSOUND_PARAM_ST`: reload +0x2, magazine_reload +0x4, reload_frame +0x6,
+        // charged +0xA, fly_loop +0xC, after_accel_follow +0x10, se_range_type +0x12.
+        // `0x82892790` loads the row; `0x82893ec0` reads +0x740..+0x74c; `0x82893624`
+        // loads se_range_type from +0x752; `0x82891ce8` selects fly_loop/after_accel/
+        // after_accel_follow from +0xC/+0xE/+0x10.
+        let heat = weapon_sound_row(50710).expect("HEAT howitzer sound row");
+        assert_eq!(heat.reload, 112);
+        assert_eq!(heat.reload_frame, 45);
+        assert_eq!(heat.fly_loop, 8007);
+        assert_eq!(heat.se_range_type, 3);
+
+        let charged = weapon_sound_row(60710).expect("OW charged sound row");
+        assert_eq!(charged.charged, 5601);
+
+        let follow = weapon_sound_row(53210).expect("missile follow sound row");
+        assert_eq!(follow.after_accel_follow, 8088);
+
+        // A live category-10 part resolves the same row through `gun_from_category`.
+        let hit = part_field(1720, 10, "hit_id") as u32;
+        let row = weapon_sound_row(hit).expect("part 1720 sound row");
+        let gun = gun(1720);
+        assert_eq!(gun.reload, row.reload);
+        assert_eq!(gun.magazine_reload, row.magazine_reload);
+        assert_eq!(gun.reload_frame, row.reload_frame);
+        assert_eq!(gun.charged, row.charged);
+        assert_eq!(gun.fly_loop, row.fly_loop);
+        assert_eq!(gun.after_accel_follow, row.after_accel_follow);
+        assert_eq!(gun.se_range_type, row.se_range_type);
+    }
 
     fn enemy_spec(id: u32) -> EnemyWeaponSpec {
         let row = find(ENEMY_ENEMYWEAPON_BIN, id).expect("enemy weapon row");
