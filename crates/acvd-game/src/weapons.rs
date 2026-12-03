@@ -10128,6 +10128,8 @@ pub(crate) fn spawn_net_projectile(
         gun: *gun,
         seed: event.seed,
         barrel: event.barrel,
+        group_index: 0,
+        group_count: 1,
     };
     let owner = acvd_sim::ids::NetId(event.shooter.get());
     let (flight, material) = if gun.kind == simw::Kind::Missile {

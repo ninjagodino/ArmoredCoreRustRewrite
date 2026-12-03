@@ -13,7 +13,7 @@ STATUS_TIMEOUT, RENAME_TIMEOUT = 2.5, 10
 
 def load_symbols(path):
     valid, invalid = [], []
-    with path.open(newline="", encoding="utf-8") as f:
+    with path.open(newline="", encoding="utf-8-sig") as f:
         for lineno, row in enumerate(csv.DictReader(f), start=2):
             addr = (row.get("addr") or "").strip()
             name = (row.get("name") or "").strip()

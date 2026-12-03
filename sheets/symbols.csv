@@ -287,3 +287,21 @@
 0x82ce6ed0,BulletHitDecal_setParams,"Copies the full BULLETDECAL_PARAM_ST row (38 floats +0x0..+0x94 and ids +0x98..+0xa0) into the impact-decal runtime object.","py tools/x360dis/x360dis.py --func 0x82ce6ed0 (copies +0x0..+0xa0); caller 0x82c447d0 passes row+0x30"
 0x82c447d0,BulletHitDecal_spawn,"Bullet impact decal spawner: copies the decal row via 0x82ce6ed0 then submits it to 0x82cf0218.","py tools/x360dis/x360dis.py --range 0x82c447c0 0x82c44880; calls 0x82ce6ed0 and 0x82cf0218"
 0x82b7df50,BulletStatusError_applyPerf,"Reads status-error performance halfwords (+0x28 life/leg_move, +0x2a leg_stability, +0x2c gene_en, +0x2e gene_ow) and writes float multipliers into the status object.","py tools/x360dis/x360dis.py --func 0x82b7df50: lha +0x28..+0x2e, stfs +0x60/+0x64/+0x68/+0x6c; 44 vtable slots"
+0x828ed0c8,Missile_lockAcquireVolume,"Builds the missile auto-lock search volume from BulletMissileSt LockAng (+0x4c, deg to rad via 0x8371c0e8) and LockDist (+0x48, metres).",x360dis 0x828ed0c8; caller 0x828ed320; row ptr at missile+4
+0x828eac20,Missile_traceGate,"Target retention gate: rejects distance > TraceDist (+0x50) and angle > TraceAng (+0x54, cos compare).",x360dis 0x828eac20
+0x828eb490,Missile_steerTarget,Missile homing steer using TraceTrunAngle (+0x44) and the TraceAng (+0x54) cone; honors ForceTraceFrame (+0x42).,x360dis 0x828eb490
+0x828eb350,Missile_targetValidLockOnce,Target validity for homing; LockOnce (+0x79) blocks steering until the first lock flag is set.,x360dis 0x828eb350
+0x828ea038,Missile_heightActionCheck,Height-action trigger: falling and launch_y - current_y >= HeightActStartDist (+0x60).,x360dis 0x828ea038
+0x828eb758,Missile_actionIds,Collects StdActID/HeightActID/CloseActID/TargetLostActID (+0x40/+0x64/+0x5c/+0x65) into the four action slots.,x360dis 0x828eb758
+0x828ec770,Missile_decoyCheck,"Decoy attraction check using max(DecoyResist,1) (+0x66) and a 0..99 roll; calls 0x828ed398.",x360dis 0x828ec770
+0x828ed398,Missile_decoyAngleCheck,Compares decoy_resist percentages against candidate decoy angles; returns 1 when the decoy wins.,x360dis 0x828ed398
+0x828ec5d0,Missile_ctorQuake,Missile state constructor: MaxQuakeAngle (+0x78) to radians at +0xdc; QuakeFrame (+0x7a) seeds 0x828e9cf0.,x360dis 0x828ec5d0
+0x828e9cf0,Missile_quakeRandom,Launch quake: random angular rate scaled by QuakeFrame; writes +0x0c/+0x10.,x360dis 0x828e9cf0
+0x828ecfa8,Missile_tick,Missile per-tick state machine; bFollowBulletVel (+0x41) sets flag +0xec; states 0/1/2 call 0x828ece70/0x828ec898/0x828ec0a8.,x360dis 0x828ecfa8
+0x828ec898,Missile_homingTick,Homing tick: AccelEndFrame (+0x34) drives the state switch and air_cp/after_accel_gravity integration.,x360dis 0x828ec898
+0x8298c868,Missile_runtimeCtor,"Copies BULLET_MISSILE_ST into the runtime missile: +0x70 perf rate -> +0x294, +0x74 weight -> +0x298, +0x78 max quake -> +0x2b4, +0x64 height act -> +0x2b3, +0x5c close act -> +0x38c.",x360dis 0x8298c868
+0x8298e690,Missile_runtimeTick,"Runtime missile tick: distance accumulator +0x2a0, decay +0x2a4, Min/MaxSpeedKmH, per-action fire.",x360dis 0x8298e690
+0x8298bdf8,Missile_perfRandomGate,Returns true when PerfRandomRate (runtime +0x294) is >0 and below the travelled distance; selects the air-physics branch.,x360dis 0x8298bdf8
+0x8298bdc8,Missile_bulletWeightGate,Returns true when BulletWeight (runtime +0x298) is >0 and below the travelled distance; selects weight-scaled physics.,x360dis 0x8298bdc8
+0x829b17a0,Missile_crowdSpreadRadius,Salvo spread radius: lerp GroupCtrlMinSpread/MaxSpread (+0x68/+0x69) by distance/GroupCtrlSpreadDist (+0x6a).,x360dis 0x829b17a0
+0x829b1dc8,Missile_crowdDistribute,Crowd dispatch on CrowdType (+0x67) and per-type spread around the locked target; calls 0x829b17a0.,x360dis 0x829b1dc8

@@ -151,6 +151,95 @@ pub struct Flight {
     pub stall_to_vanish_frame: Option<f32>,
 }
 
+/// Missile action selected by `BulletMissileSt::StdActID` / `HeightActID` /
+/// `CloseActID` / `TargetLostActID` (`MISSILE_ACTION_ID`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MissileAction {
+    /// 0 現状維持 — keep the current direction.
+    #[default]
+    Keep,
+    /// 1 通常追尾 — steer toward the target at `TraceTrunAngle`.
+    Homing,
+    /// 2 自律探索後追尾 — wander until the target is acquired, then home.
+    SearchThenHoming,
+    /// 3 追尾（水平のみ） — home in yaw only, keeping the current vertical speed.
+    HomingHorizontal,
+    /// 4 直進 — fly straight along the launch direction.
+    Straight,
+    /// 5 直進（ターゲット現在位置へ） — aim once at the target, then fly straight.
+    StraightToTarget,
+    /// 6 迷走 — wander on a deterministic random heading.
+    Wander,
+    /// 7 射撃 — fire `ShootBulletID` at `ShootInterval` frames.
+    Shoot,
+    /// 8 射撃（後死亡） — fire once, then disappear.
+    ShootThenDie,
+    /// 9 自爆 — detonate.
+    SelfDestruct,
+    /// 10 ターゲット周回 — orbit the target.
+    Orbit,
+}
+
+impl MissileAction {
+    pub fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Homing,
+            2 => Self::SearchThenHoming,
+            3 => Self::HomingHorizontal,
+            4 => Self::Straight,
+            5 => Self::StraightToTarget,
+            6 => Self::Wander,
+            7 => Self::Shoot,
+            8 => Self::ShootThenDie,
+            9 => Self::SelfDestruct,
+            10 => Self::Orbit,
+            _ => Self::Keep,
+        }
+    }
+
+    pub fn is_homing(self) -> bool {
+        matches!(
+            self,
+            Self::Homing | Self::SearchThenHoming | Self::HomingHorizontal | Self::Orbit
+        )
+    }
+}
+
+/// `MISSILE_CROWD_ID`: missile-salvo spread pattern.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MissileCrowd {
+    #[default]
+    None,
+    Random,
+    Circle,
+    StraightLine,
+    RandomGround,
+    CircleGround,
+    StraightLineGround,
+}
+
+impl MissileCrowd {
+    pub fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Random,
+            2 => Self::Circle,
+            3 => Self::StraightLine,
+            4 => Self::RandomGround,
+            5 => Self::CircleGround,
+            6 => Self::StraightLineGround,
+            _ => Self::None,
+        }
+    }
+
+    /// Ground variants keep the spread horizontal; air variants also fan vertically.
+    pub fn ground(self) -> bool {
+        matches!(
+            self,
+            Self::RandomGround | Self::CircleGround | Self::StraightLineGround
+        )
+    }
+}
+
 /// Sub-munition split specification from `BulletMissileSt`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MissileSplit {
@@ -179,6 +268,58 @@ pub struct MissileFlight {
     pub hit_radius: f32,
     pub proximity_fuse_range: f32,
     pub split: Option<MissileSplit>,
+    /// `bShootable` (+0x04): may be shot down by an `bInterceptable` bullet.
+    pub shootable: bool,
+    /// `bCanGoWater` (+0x05): passes through water instead of expiring.
+    pub can_go_water: bool,
+    /// `bInterceptable` (+0x07): can shoot down `bShootable` bullets.
+    pub interceptable: bool,
+    /// `StdActID` (+0x40): action after `ActStartFrame`.
+    pub std_act: MissileAction,
+    /// `bFollowBulletVel` (+0x41): orientation follows velocity before the action.
+    pub follow_bullet_vel: bool,
+    /// `ForceTraceFrame` (+0x42): frames after launch where trace limits are ignored.
+    pub force_trace_frame: f32,
+    /// `LockDist` (+0x48): auto-lock acquisition radius in metres.
+    pub lock_dist: f32,
+    /// `LockAng` (+0x4c): auto-lock acquisition half-angle in degrees.
+    pub lock_ang_deg: f32,
+    /// `TraceDist` (+0x50): maximum target range while homing, in metres.
+    pub trace_dist: f32,
+    /// `TraceAng` (+0x54): maximum target off-boresight angle while homing, degrees.
+    pub trace_ang_deg: f32,
+    /// `HeightActStartDist` (+0x60): descent (m) from launch that triggers `HeightActID`.
+    pub height_act_start_dist: f32,
+    /// `HeightActID` (+0x64).
+    pub height_act: MissileAction,
+    /// `TargetLostActID` (+0x65).
+    pub target_lost_act: MissileAction,
+    /// `CrowdType` (+0x67): salvo spread pattern.
+    pub crowd: MissileCrowd,
+    /// `GroupCtrlMinSpread` (+0x68): spread radius at zero target distance, metres.
+    pub group_ctrl_min_spread: f32,
+    /// `GroupCtrlMaxSpread` (+0x69): spread radius at/after `GroupCtrlSpreadDist`.
+    pub group_ctrl_max_spread: f32,
+    /// `GroupCtrlSpreadDist` (+0x6a): target distance where spread reaches max, metres.
+    pub group_ctrl_spread_dist: f32,
+    /// `HitBulletID` (+0x6c): bullet spawned alongside the impact blast.
+    pub hit_bullet_id: u32,
+    /// `PerfRandomRate` (+0x70): random acceleration/homing variation, 0..1.
+    pub perf_random_rate: f32,
+    /// `BulletWeight` (+0x74): speed-change inertia (heavier reacts slower).
+    pub bullet_weight: f32,
+    /// `MaxQuakeAngle` (+0x78): launch wobble amplitude, degrees.
+    pub max_quake_angle_deg: f32,
+    /// `LockOnce` (+0x79): require a lock before homing (`0` = free homing).
+    pub lock_once: bool,
+    /// `QuakeFrame` (+0x7a): launch wobble duration, frames.
+    pub quake_frame: f32,
+    /// `CloseActID` (+0x5c): action when the close trigger fires.
+    pub close_act: MissileAction,
+    /// `CloseActStartDist` (+0x58): close-trigger target range, metres.
+    pub close_act_start_dist: f32,
+    /// `CloseActStartFrame` (+0x5e): close-trigger minimum age, frames.
+    pub close_act_start_frame: f32,
 }
 
 /// Melee blade parameters from `bullet/bulletblade.bin` and `acvparts.bin` category 10.
@@ -711,6 +852,9 @@ pub struct Shot {
     pub seed: u8,
     /// Weapon-arm barrel/muzzle index (alternates the two primary L/R dummies).
     pub barrel: u8,
+    /// Salvo index/count for `MissileCrowd` spread (`GroupCtrl*`).
+    pub group_index: u8,
+    pub group_count: u8,
 }
 
 /// Output of one armament tick.
@@ -1279,6 +1423,8 @@ impl Armament {
                             gun: *gun,
                             seed,
                             barrel: 0,
+                            group_index: self.salvo_index.min(255) as u8,
+                            group_count: gun.burst_count.max(1).min(255) as u8,
                         });
                     }
                     self.salvo_timer = self.shoulder.burst_interval.max(3.0);
@@ -1325,6 +1471,8 @@ impl Armament {
                 gun: shot_gun,
                 seed,
                 barrel,
+                group_index: 0,
+                group_count: 1,
             });
             return;
         }
@@ -1371,6 +1519,8 @@ impl Armament {
                 gun: shot_gun,
                 seed,
                 barrel: barrel.wrapping_add(p as u8),
+                group_index: p.min(255) as u8,
+                group_count: pellets.min(255) as u8,
             });
         }
     }
@@ -1523,13 +1673,70 @@ pub struct Missile {
     pub split_depth: u8,
     pub blast: Option<ImpactBlast>,
     pub seed: u8,
+    /// Current `MISSILE_ACTION_ID` action.
+    pub action: MissileAction,
+    pub action_age: f32,
+    pub action_started: bool,
+    /// Launch direction kept by straight/keep actions.
+    pub launch_dir: Vec3,
+    /// World Y at launch; `HeightActStartDist` is measured down from here.
+    pub launch_y: f32,
+    /// Target acquired inside `LockDist`/`LockAng` at least once.
+    pub locked_once: bool,
+    /// Target was lost; `TargetLostActID` is latched.
+    pub target_lost: bool,
+    pub height_action_done: bool,
+    pub close_action_done: bool,
+    /// Deterministic `PerfRandomRate` multiplier for accel/homing.
+    pub perf_scale: f32,
+    /// Quake wobble remaining/total frames and rotation axis.
+    pub quake_left: f32,
+    pub quake_total: f32,
+    pub quake_axis: Vec3,
+    /// Salvo spread pattern/index.
+    pub crowd: MissileCrowd,
+    pub group_index: u8,
+    pub group_count: u8,
+    /// Sub-munitions to spawn this tick (`ShootBulletID` action).
+    pub pending_fire: u8,
+    pub fired: bool,
+    /// Parent detonates instead of just expiring (`SelfDestruct`).
+    pub detonate: bool,
+}
+
+/// Rotates `dir` toward `to` by at most `deg_s * TICK_DT` degrees.
+fn turn_toward(dir: Vec3, to: Vec3, deg_s: f32) -> Vec3 {
+    let dot = dir.dot(to).clamp(-1.0, 1.0);
+    let ang = dot.acos();
+    if ang <= 1.0e-4 {
+        return dir;
+    }
+    let max_turn = deg_s.max(0.0).to_radians() * TICK_DT;
+    let frac = (max_turn / ang).min(1.0);
+    let rot = Quat::from_rotation_arc(dir, to);
+    (Quat::IDENTITY.slerp(rot, frac) * dir).normalize_or(dir)
 }
 
 impl Missile {
-    pub fn from_shot(shot: &Shot, owner: NetId) -> Self {
-        let gun = &shot.gun;
+    pub fn from_shot(shot: &Shot, owner: NetId) -> Self {        let gun = &shot.gun;
         let flight = gun.missile_flight.unwrap_or_default();
         let max_life = ((flight.accel_end_frame + 120.0) / TICK_RATE).clamp(5.0, 14.0);
+        let perf_scale = if flight.perf_random_rate > 0.0 {
+            let mut rng = Pcg32::new(u64::from(shot.seed) ^ 0x50_45_52_46, 0x9E37_79B9);
+            1.0 + (rng.next_f32() * 2.0 - 1.0) * flight.perf_random_rate.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let quake_total = flight.quake_frame.max(0.0);
+        let quake_axis = {
+            let mut rng = Pcg32::new(u64::from(shot.seed) ^ 0x51_55_41_4B, 0x85EB_CA6B);
+            let axis = Vec3::new(
+                rng.next_f32() * 2.0 - 1.0,
+                rng.next_f32() * 2.0 - 1.0,
+                rng.next_f32() * 2.0 - 1.0,
+            );
+            axis.normalize_or(Vec3::Y)
+        };
         Self {
             id: shot.id,
             owner,
@@ -1556,6 +1763,25 @@ impl Missile {
             split_depth: 0,
             blast: None,
             seed: shot.seed,
+            action: MissileAction::Keep,
+            action_age: 0.0,
+            action_started: false,
+            launch_dir: shot.dir,
+            launch_y: shot.position.y,
+            locked_once: false,
+            target_lost: false,
+            height_action_done: false,
+            close_action_done: false,
+            perf_scale,
+            quake_left: quake_total,
+            quake_total,
+            quake_axis,
+            crowd: flight.crowd,
+            group_index: shot.group_index,
+            group_count: shot.group_count,
+            pending_fire: 0,
+            fired: false,
+            detonate: false,
         }
     }
 
@@ -1566,6 +1792,7 @@ impl Missile {
             return None;
         }
         self.age_frames += 1.0;
+        self.action_age += TICK_DT;
         let in_launch = self.age_frames < self.flight.accel_start_frame;
         let in_boost = self.age_frames >= self.flight.accel_start_frame
             && self.age_frames <= self.flight.accel_end_frame;
@@ -1573,32 +1800,259 @@ impl Missile {
         if just_ignited {
             self.ignited = true;
         }
-        let homing = self.age_frames >= self.flight.act_start_frame
-            && self.age_frames <= self.flight.accel_end_frame;
         let mut speed = self.velocity.length();
         let mut dir = if speed > 1.0e-4 {
             self.velocity / speed
         } else {
-            Vec3::NEG_Z
+            self.launch_dir
         };
-        if homing {
-            if let Some(tpos) = target_pos {
-                let to_target = (tpos - self.position).normalize_or_zero();
-                if to_target != Vec3::ZERO {
-                    let dot = dir.dot(to_target).clamp(-1.0, 1.0);
-                    let ang = dot.acos();
-                    let max_turn = self.flight.trace_turn_deg_s.max(30.0).to_radians() * TICK_DT;
-                    if ang > 1.0e-4 {
-                        let frac = (max_turn / ang).min(1.0);
-                        let rot = Quat::from_rotation_arc(dir, to_target);
-                        dir = (Quat::IDENTITY.slerp(rot, frac) * dir).normalize_or_zero();
-                    }
+
+        // `StdActID` starts at `ActStartFrame` (+0x38), replacing the launch keep.
+        if !self.action_started && self.age_frames >= self.flight.act_start_frame.max(0.0) {
+            self.action = self.flight.std_act;
+            self.action_started = true;
+            self.action_age = 0.0;
+            if self.action == MissileAction::Keep {
+                self.launch_dir = dir;
+            }
+        }
+
+        // Target acquisition (`LockDist`/`LockAng`, 0x828ed0c8) and retention
+        // (`TraceDist`/`TraceAng`, 0x828eac20) with `ForceTraceFrame` grace.
+        let mut aim = None;
+        let mut raw_target_dist = None;
+        if let Some(tpos) = target_pos {
+            let rel = tpos - self.position;
+            let dist = rel.length();
+            if dist > 1.0e-3 {
+                raw_target_dist = Some(dist);
+                let to_target = rel / dist;
+                let angle = dir.angle_between(to_target);
+                let acquired = self.flight.lock_dist > 0.0
+                    && dist <= self.flight.lock_dist
+                    && angle <= self.flight.lock_ang_deg.to_radians();
+                if acquired {
+                    self.locked_once = true;
+                }
+                let lock_ok = !self.flight.lock_once || self.locked_once;
+                let trace_ok = self.flight.trace_dist > 0.0
+                    && dist <= self.flight.trace_dist
+                    && angle <= self.flight.trace_ang_deg.to_radians();
+                let forced = self.age_frames <= self.flight.force_trace_frame;
+                if lock_ok && (trace_ok || forced) {
+                    aim = Some((to_target, dist));
+                } else if self.action.is_homing() && !self.target_lost {
+                    self.target_lost = true;
+                }
+            }
+        } else if self.action.is_homing() {
+            self.target_lost = true;
+        }
+
+        // `TargetLostActID` (+0x65) latches once.
+        if self.target_lost && self.action.is_homing() {
+            self.action = self.flight.target_lost_act;
+            self.action_age = 0.0;
+            if self.action == MissileAction::StraightToTarget {
+                if let Some((to_target, _)) = aim {
+                    self.launch_dir = to_target;
                 }
             }
         }
+
+        // `HeightActStartDist`/`HeightActID` (+0x60/+0x64): falling past the
+        // launch height by the configured distance.
+        if !self.height_action_done
+            && self.flight.height_act != MissileAction::Keep
+            && self.velocity.y < 0.0
+            && (self.launch_y - self.position.y) >= self.flight.height_act_start_dist.max(0.0)
+        {
+            self.action = self.flight.height_act;
+            self.action_age = 0.0;
+            self.height_action_done = true;
+            self.fired = false;
+        }
+
+        // `CloseActStartFrame`/`CloseActStartDist`/`CloseActID` (+0x5e/+0x58/+0x5c).
+        if !self.close_action_done
+            && self.flight.close_act != MissileAction::Keep
+            && self.flight.close_act_start_dist > 0.0
+            && self.age_frames >= self.flight.close_act_start_frame
+        {
+            if let Some(dist) = raw_target_dist {
+                if dist <= self.flight.close_act_start_dist {
+                    self.action = self.flight.close_act;
+                    self.action_age = 0.0;
+                    self.close_action_done = true;
+                    self.fired = false;
+                }
+            }
+        }
+
+        // `CrowdType`/`GroupCtrlMinSpread`/`GroupCtrlMaxSpread`/`GroupCtrlSpreadDist`
+        // (+0x67..+0x6b): 0x829b17a0 interpolates the salvo radius from min at
+        // zero range to max at `GroupCtrlSpreadDist`; 0x829b1dc8 distributes the
+        // salvo around the target.
+        if let Some((to_target, dist)) = aim {
+            if self.crowd != MissileCrowd::None && self.group_count > 1 {
+                let (min, max) = (
+                    self.flight.group_ctrl_min_spread,
+                    self.flight.group_ctrl_max_spread,
+                );
+                let radius = if self.flight.group_ctrl_spread_dist > 0.0 {
+                    let t = (dist / self.flight.group_ctrl_spread_dist).clamp(0.0, 1.0);
+                    min + (max - min) * t
+                } else {
+                    max
+                };
+                let angle = match self.crowd {
+                    MissileCrowd::Circle | MissileCrowd::CircleGround => {
+                        std::f32::consts::TAU * f32::from(self.group_index)
+                            / f32::from(self.group_count)
+                    }
+                    MissileCrowd::StraightLine | MissileCrowd::StraightLineGround => {
+                        if self.group_index % 2 == 0 {
+                            0.0
+                        } else {
+                            std::f32::consts::PI
+                        }
+                    }
+                    MissileCrowd::Random | MissileCrowd::RandomGround => {
+                        let mut rng =
+                            Pcg32::new(u64::from(self.seed) ^ u64::from(self.group_index), 0xC0_4D);
+                        rng.next_f32() * std::f32::consts::TAU
+                    }
+                    MissileCrowd::None => 0.0,
+                };
+                let right = to_target.cross(Vec3::Y).normalize_or(Vec3::X);
+                let up = if self.crowd.ground() {
+                    Vec3::ZERO
+                } else {
+                    right.cross(to_target).normalize_or(Vec3::Y)
+                };
+                let offset = right * (angle.cos() * radius) + up * (angle.sin() * radius);
+                aim = Some(((to_target * dist + offset).normalize_or(to_target), dist));
+            }
+        }
+
+        // Action steering.
+        match self.action {
+            MissileAction::Homing | MissileAction::SearchThenHoming => {
+                if let Some((to_target, _)) = aim {
+                    let steer = if self.action == MissileAction::SearchThenHoming {
+                        self.locked_once
+                    } else {
+                        true
+                    };
+                    if steer {
+                        dir = turn_toward(
+                            dir,
+                            to_target,
+                            self.flight.trace_turn_deg_s * self.perf_scale,
+                        );
+                    }
+                }
+            }
+            MissileAction::HomingHorizontal => {
+                if let Some((to_target, _)) = aim {
+                    let flat = Vec3::new(to_target.x, 0.0, to_target.z);
+                    if flat.length_squared() > 1.0e-6 {
+                        dir = turn_toward(
+                            dir,
+                            flat.normalize_or(dir),
+                            self.flight.trace_turn_deg_s * self.perf_scale,
+                        );
+                        dir.y = (self.velocity.y / speed.max(1.0e-4)).clamp(-1.0, 1.0);
+                        dir = dir.normalize_or(self.launch_dir);
+                    }
+                }
+            }
+            MissileAction::Orbit => {
+                if let Some((to_target, _)) = aim {
+                    let tangent = Vec3::Y.cross(to_target).normalize_or(Vec3::ZERO);
+                    if tangent != Vec3::ZERO {
+                        let desired = (tangent + to_target * 0.15).normalize_or(tangent);
+                        dir = turn_toward(
+                            dir,
+                            desired,
+                            self.flight.trace_turn_deg_s * self.perf_scale,
+                        );
+                    }
+                }
+            }
+            MissileAction::Straight => {
+                dir = self.launch_dir;
+            }
+            MissileAction::Keep => {
+                if self.action_started || !self.flight.follow_bullet_vel {
+                    dir = self.launch_dir;
+                }
+            }
+            MissileAction::StraightToTarget => {
+                if self.action_age <= TICK_DT {
+                    if let Some((to_target, _)) = aim {
+                        self.launch_dir = to_target;
+                    }
+                }
+                dir = self.launch_dir;
+            }
+            MissileAction::Wander => {
+                let phase = (self.age_frames as u32 / 30).wrapping_add(u32::from(self.seed));
+                let mut rng = Pcg32::new(u64::from(phase) ^ u64::from(self.seed), 0x5EED_5EED);
+                let yaw = rng.next_f32() * std::f32::consts::TAU;
+                let pitch = (rng.next_f32() - 0.5) * 1.2;
+                let desired = Vec3::new(yaw.cos() * pitch.cos(), pitch.sin(), yaw.sin() * pitch.cos());
+                dir = turn_toward(
+                    dir,
+                    desired.normalize_or(dir),
+                    self.flight.trace_turn_deg_s * self.perf_scale,
+                );
+            }
+            MissileAction::Shoot | MissileAction::ShootThenDie => {
+                if !self.fired {
+                    self.fired = true;
+                    if let Some(split) = self.flight.split {
+                        self.pending_fire = split.count.max(1);
+                    }
+                }
+                if self.action == MissileAction::ShootThenDie && self.action_age > 0.0 {
+                    self.action = MissileAction::SelfDestruct;
+                }
+            }
+            MissileAction::SelfDestruct => {
+                self.detonate = true;
+                self.life = 0.0;
+                return None;
+            }
+        }
+
+        // `MaxQuakeAngle`/`QuakeFrame` (+0x78/+0x7a): decaying launch wobble.
+        if self.quake_left > 0.0 && self.quake_total > 0.0 {
+            let amp =
+                self.flight.max_quake_angle_deg.to_radians() * (self.quake_left / self.quake_total);
+            let phase = self.age_frames * 0.7 + f32::from(self.seed);
+            let rot = Quat::from_axis_angle(self.quake_axis, amp * phase.sin());
+            dir = (rot * dir).normalize_or(dir);
+            self.quake_left -= 1.0;
+        }
+
+        // `bFollowBulletVel` (+0x41): before the action starts, a false flag keeps
+        // the launch heading even when gravity bends the velocity.
+        if !self.action_started && !self.flight.follow_bullet_vel {
+            dir = self.launch_dir;
+        }
+
+        // `PerfRandomRate` scales acceleration/homing, `BulletWeight` makes speed
+        // changes slower without affecting gravity.
+        let weight = if self.flight.bullet_weight > 0.0 {
+            self.flight.bullet_weight
+        } else {
+            1.0
+        };
         if in_boost {
+            let accel = self.flight.accel * self.perf_scale;
             let drag = speed * self.flight.air_cp;
-            speed = (speed + self.flight.accel - drag).max(0.0);
+            speed = (speed + (accel - drag) / weight).max(0.0);
             if self.flight.max_speed > 0.0 {
                 speed = speed.clamp(self.flight.min_speed, self.flight.max_speed);
             }
@@ -1607,8 +2061,8 @@ impl Missile {
             self.velocity = dir * speed;
             self.velocity.y -= self.flight.before_accel_gravity;
         } else {
-            let drag = (speed * self.flight.air_cp + self.flight.brake).min(speed);
-            speed = (speed - drag).max(0.0);
+            let drag = (speed * self.flight.air_cp + self.flight.brake).min(speed * weight);
+            speed = (speed - drag / weight).max(0.0);
             self.velocity = dir * speed;
             self.velocity.y -= self.flight.after_accel_gravity;
         }
@@ -1621,6 +2075,34 @@ impl Missile {
         let mult = self.decay.multiplier(self.distance);
         (self.damage_power * mult, self.damage_recoil * mult)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_missile(
+    flight: MissileFlight,
+    id: u32,
+    position: Vec3,
+    dir: Vec3,
+    target: Option<NetId>,
+) -> Missile {
+    let mut gun = silent();
+    gun.kind = Kind::Missile;
+    gun.is_missile = true;
+    gun.init_speed = 100.0;
+    gun.missile_flight = Some(flight);
+    let shot = Shot {
+        id: ProjectileId(id),
+        slot: WeaponSlot::Shoulder,
+        position,
+        dir,
+        target,
+        gun,
+        seed: 7,
+        barrel: 0,
+        group_index: 0,
+        group_count: 1,
+    };
+    Missile::from_shot(&shot, NetId(1))
 }
 
 /// Applies a melee blade swing hit window to a target AC.
@@ -1883,6 +2365,32 @@ pub fn flight(id: u32, init_speed: f32) -> (Kind, Flight, Option<MissileFlight>,
                     count: d.once_shoot_count,
                     shoot_speed: d.shoot_speed as f32,
                 }),
+            shootable: d.b_shootable != 0,
+            can_go_water: d.b_can_go_water != 0,
+            interceptable: d.b_interceptable != 0,
+            std_act: MissileAction::from_raw(d.std_act_id),
+            follow_bullet_vel: d.b_follow_bullet_vel != 0,
+            force_trace_frame: d.force_trace_frame as f32,
+            lock_dist: d.lock_dist,
+            lock_ang_deg: d.lock_ang,
+            trace_dist: d.trace_dist,
+            trace_ang_deg: d.trace_ang,
+            height_act_start_dist: d.height_act_start_dist,
+            height_act: MissileAction::from_raw(d.height_act_id),
+            target_lost_act: MissileAction::from_raw(d.target_lost_act_id),
+            crowd: MissileCrowd::from_raw(d.crowd_type),
+            group_ctrl_min_spread: f32::from(d.group_ctrl_min_spread),
+            group_ctrl_max_spread: f32::from(d.group_ctrl_max_spread),
+            group_ctrl_spread_dist: f32::from(d.group_ctrl_spread_dist),
+            hit_bullet_id: d.hit_bullet_id.max(0) as u32,
+            perf_random_rate: d.perf_random_rate,
+            bullet_weight: d.bullet_weight,
+            max_quake_angle_deg: f32::from(d.max_quake_angle),
+            lock_once: d.lock_once != 0,
+            quake_frame: f32::from(d.quake_frame),
+            close_act: MissileAction::from_raw(d.close_act_id),
+            close_act_start_dist: d.close_act_start_dist,
+            close_act_start_frame: d.close_act_start_frame as f32,
         };
         return (
             Kind::Missile,
@@ -1988,6 +2496,70 @@ pub fn impact_blast_from_arise(arise_id: u32) -> Option<ImpactBlast> {
         hit_fx: if fx.hit > 0 { fx.hit } else { fx.bullet },
         hit_se: if hit_se.hi > 0 { hit_se.hi } else { hit_se.low },
     })
+}
+
+/// Resolves `BulletMissileSt::HitBulletID` (+0x6c) into an impact blast. The
+/// id may point at an arise or explosion row; missile/rigid/energy ids are
+/// spawned separately by `missile_from_bullet_id`.
+pub fn impact_blast_from_bullet(bullet_id: u32) -> Option<ImpactBlast> {
+    if bullet_id == 0 {
+        return None;
+    }
+    if let Some(blast) = impact_blast_from_arise(bullet_id) {
+        return Some(blast);
+    }
+    let explosion = &find(BULLET_BULLETEXPLOSION_BIN, bullet_id)?.data;
+    let radius = explosion.max_radius.max(explosion.init_radius);
+    if radius <= 0.0 {
+        return None;
+    }
+    Some(ImpactBlast {
+        radius,
+        damage_type: DamageType::from_raw(0),
+        damage_power: explosion.decay_power,
+        damage_recoil: explosion.decay_recoil,
+        hit_fx: 0,
+        hit_se: 0,
+    })
+}
+
+/// Builds a missile from a raw `BulletMissileSt` id, used by `HitBulletID`,
+/// `ShootBulletID`, and the close-action split. Returns `None` for non-missiles.
+#[allow(clippy::too_many_arguments)]
+pub fn missile_from_bullet_id(
+    bullet_id: u32,
+    id: ProjectileId,
+    owner: NetId,
+    slot: WeaponSlot,
+    position: Vec3,
+    dir: Vec3,
+    target: Option<NetId>,
+    seed: u8,
+    group_index: u8,
+    group_count: u8,
+) -> Option<Missile> {
+    let (kind, _, missile_flight, init_speed) = flight(bullet_id, 0.0);
+    if kind != Kind::Missile {
+        return None;
+    }
+    let mut gun = silent();
+    gun.kind = kind;
+    gun.is_missile = true;
+    gun.init_speed = init_speed;
+    gun.missile_flight = missile_flight;
+    let shot = Shot {
+        id,
+        slot,
+        position,
+        dir,
+        target,
+        gun,
+        seed,
+        barrel: 0,
+        group_index,
+        group_count,
+    };
+    Some(Missile::from_shot(&shot, owner))
 }
 
 /// Pose id used by the client for an active blade swing; kept here so the sim never names clips.
@@ -2260,5 +2832,284 @@ mod tests {
                 "part {part} 240 Hz: {at_240} vs {expected}"
             );
         }
+    }
+
+    fn missile_test_flight() -> MissileFlight {
+        MissileFlight {
+            accel: 0.0,
+            air_cp: 0.0,
+            before_accel_gravity: 0.0,
+            after_accel_gravity: 0.0,
+            brake: 0.0,
+            accel_start_frame: 0.0,
+            accel_end_frame: 1000.0,
+            act_start_frame: 0.0,
+            trace_turn_deg_s: 0.0,
+            min_speed: 0.0,
+            max_speed: 0.0,
+            hit_radius: 0.5,
+            proximity_fuse_range: 0.0,
+            split: None,
+            shootable: true,
+            can_go_water: false,
+            interceptable: false,
+            std_act: MissileAction::Homing,
+            follow_bullet_vel: true,
+            force_trace_frame: 0.0,
+            lock_dist: 0.0,
+            lock_ang_deg: 0.0,
+            trace_dist: 0.0,
+            trace_ang_deg: 0.0,
+            height_act_start_dist: 0.0,
+            height_act: MissileAction::Keep,
+            target_lost_act: MissileAction::Keep,
+            crowd: MissileCrowd::None,
+            group_ctrl_min_spread: 0.0,
+            group_ctrl_max_spread: 0.0,
+            group_ctrl_spread_dist: 0.0,
+            hit_bullet_id: 0,
+            perf_random_rate: 0.0,
+            bullet_weight: 1.0,
+            max_quake_angle_deg: 0.0,
+            lock_once: false,
+            quake_frame: 0.0,
+            close_act: MissileAction::Keep,
+            close_act_start_dist: 0.0,
+            close_act_start_frame: 0.0,
+        }
+    }
+
+    // `LockDist` +0x48 / `LockAng` +0x4c: 0x828ed0c8 uses them for the missile's
+    // auto-lock acquisition volume.
+    #[test]
+    fn missile_lock_dist_and_ang_gate_acquisition() {
+        let mut flight = missile_test_flight();
+        flight.lock_dist = 100.0;
+        flight.lock_ang_deg = 20.0;
+        flight.trace_dist = 800.0;
+        flight.trace_ang_deg = 180.0;
+        flight.lock_once = true;
+
+        let mut front = test_missile(flight, 1, Vec3::ZERO, Vec3::NEG_Z, None);
+        front.step_tick(Some(Vec3::new(0.0, 0.0, -50.0)));
+        assert!(front.locked_once, "target in front must be acquired");
+        assert!(!front.target_lost);
+
+        let mut behind = test_missile(flight, 2, Vec3::ZERO, Vec3::NEG_Z, None);
+        behind.step_tick(Some(Vec3::new(0.0, 0.0, 50.0)));
+        assert!(!behind.locked_once, "target outside LockAng must not lock");
+        assert!(behind.target_lost);
+    }
+
+    // `TraceDist` +0x50 / `TraceAng` +0x54: 0x828eac20 returns outside-range/cone
+    // and `TargetLostActID` +0x65 selects the lost action.
+    #[test]
+    fn missile_trace_limits_latch_target_lost_action() {
+        let mut flight = missile_test_flight();
+        flight.lock_dist = 1000.0;
+        flight.lock_ang_deg = 180.0;
+        flight.trace_dist = 100.0;
+        flight.trace_ang_deg = 10.0;
+        flight.target_lost_act = MissileAction::Straight;
+
+        let mut far = test_missile(flight, 1, Vec3::ZERO, Vec3::NEG_Z, None);
+        far.step_tick(Some(Vec3::new(0.0, 0.0, -500.0)));
+        assert!(far.target_lost, "500 m > TraceDist 100");
+        assert_eq!(far.action, MissileAction::Straight);
+
+        let mut near = test_missile(flight, 2, Vec3::ZERO, Vec3::NEG_Z, None);
+        near.step_tick(Some(Vec3::new(0.0, 0.0, -50.0)));
+        assert!(!near.target_lost);
+    }
+
+    // `HeightActStartDist` +0x60 / `HeightActID` +0x64: 0x828ea038 triggers
+    // after falling the configured distance from launch.
+    #[test]
+    fn missile_height_action_triggers_after_descent() {
+        let mut flight = missile_test_flight();
+        flight.height_act_start_dist = 20.0;
+        flight.height_act = MissileAction::SelfDestruct;
+        let mut missile = test_missile(
+            flight,
+            1,
+            Vec3::new(0.0, 100.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            None,
+        );
+        let mut detonated = false;
+        for _ in 0..40 {
+            match missile.step_tick(None) {
+                Some((delta, _)) => missile.position += delta,
+                None => {
+                    detonated = missile.detonate;
+                    break;
+                }
+            }
+        }
+        assert!(detonated, "SelfDestruct height action must fire at 20 m");
+        assert!(missile.height_action_done);
+    }
+
+    // `CloseActStartDist` +0x58 / `CloseActStartFrame` +0x5e / `CloseActID`
+    // +0x5c: 0x828eaac0 fires once both gates are met; split count feeds
+    // `ShootBulletID` children.
+    #[test]
+    fn missile_close_action_matches_distance_and_frame() {
+        let mut flight = missile_test_flight();
+        flight.close_act = MissileAction::ShootThenDie;
+        flight.close_act_start_dist = 50.0;
+        flight.close_act_start_frame = 10.0;
+        flight.split = Some(MissileSplit {
+            arise_id: 1,
+            count: 3,
+            ..Default::default()
+        });
+        let mut missile = test_missile(flight, 1, Vec3::ZERO, Vec3::NEG_Z, None);
+        for _ in 0..10 {
+            missile.step_tick(Some(Vec3::new(0.0, 0.0, -20.0)));
+        }
+        assert_eq!(missile.action, MissileAction::ShootThenDie);
+        assert_eq!(missile.pending_fire, 3);
+    }
+
+    // `CrowdType` +0x67 and `GroupCtrl*` +0x68..+0x6b: 0x829b17a0 interpolates
+    // min/max spread, 0x829b1dc8 fans the salvo around the target.
+    #[test]
+    fn missile_crowd_spread_fans_salvo() {
+        let mut flight = missile_test_flight();
+        flight.crowd = MissileCrowd::Circle;
+        flight.group_ctrl_min_spread = 5.0;
+        flight.group_ctrl_max_spread = 50.0;
+        flight.group_ctrl_spread_dist = 100.0;
+        flight.trace_turn_deg_s = 1440.0;
+        flight.trace_dist = 800.0;
+        flight.trace_ang_deg = 180.0;
+        flight.lock_dist = 800.0;
+        flight.lock_ang_deg = 180.0;
+
+        let mut left = test_missile(flight, 1, Vec3::ZERO, Vec3::NEG_Z, None);
+        left.group_index = 0;
+        left.group_count = 2;
+        let mut right = test_missile(flight, 2, Vec3::ZERO, Vec3::NEG_Z, None);
+        right.group_index = 1;
+        right.group_count = 2;
+        left.step_tick(Some(Vec3::new(0.0, 0.0, -50.0)));
+        right.step_tick(Some(Vec3::new(0.0, 0.0, -50.0)));
+        assert!(
+            left.velocity.x * right.velocity.x < 0.0,
+            "circle crowd indices must fan to opposite sides: {} vs {}",
+            left.velocity.x,
+            right.velocity.x
+        );
+    }
+
+    // `PerfRandomRate` +0x70: randomises acceleration/homing from the shot seed.
+    #[test]
+    fn missile_perf_random_rate_scales_performance() {
+        let mut base = missile_test_flight();
+        base.accel = 60.0;
+        let steady = test_missile(base, 1, Vec3::ZERO, Vec3::NEG_Z, None);
+        assert!((steady.perf_scale - 1.0).abs() < 1e-6);
+
+        let mut random = base;
+        random.perf_random_rate = 0.5;
+        let mut rolled = test_missile(random, 2, Vec3::ZERO, Vec3::NEG_Z, None);
+        assert!((0.5..=1.5).contains(&rolled.perf_scale));
+        rolled.step_tick(None);
+        let mut plain = test_missile(base, 3, Vec3::ZERO, Vec3::NEG_Z, None);
+        plain.step_tick(None);
+        assert!((rolled.velocity.length() - plain.velocity.length()).abs() > 1e-4);
+    }
+
+    // `BulletWeight` +0x74: heavier bullets change speed more slowly, gravity
+    // is unchanged.
+    #[test]
+    fn missile_bullet_weight_slows_speed_change_only() {
+        let mut light = missile_test_flight();
+        light.accel = 60.0;
+        light.bullet_weight = 1.0;
+        let mut heavy = light;
+        heavy.bullet_weight = 10.0;
+        let mut a = test_missile(light, 1, Vec3::ZERO, Vec3::NEG_Z, None);
+        let mut b = test_missile(heavy, 2, Vec3::ZERO, Vec3::NEG_Z, None);
+        a.step_tick(None);
+        b.step_tick(None);
+        let da = a.velocity.length() - 100.0;
+        let db = b.velocity.length() - 100.0;
+        assert!((da - db * 10.0).abs() < 1e-3, "{da} vs {db}");
+
+        let mut gl = missile_test_flight();
+        gl.before_accel_gravity = 10.0;
+        gl.accel_start_frame = 10.0;
+        let mut gh = gl;
+        gh.bullet_weight = 10.0;
+        let mut ga = test_missile(gl, 3, Vec3::ZERO, Vec3::NEG_Z, None);
+        let mut gb = test_missile(gh, 4, Vec3::ZERO, Vec3::NEG_Z, None);
+        ga.step_tick(None);
+        gb.step_tick(None);
+        assert!((ga.velocity.y - gb.velocity.y).abs() < 1e-5);
+    }
+
+    // `bFollowBulletVel` +0x41: false keeps the launch heading before the
+    // action starts; true lets the velocity vector (including gravity) define it.
+    #[test]
+    fn missile_follow_bullet_vel_controls_pre_action_heading() {
+        let mut flight = missile_test_flight();
+        flight.act_start_frame = 100.0;
+        flight.accel_start_frame = 10.0;
+        flight.before_accel_gravity = 10.0;
+        flight.follow_bullet_vel = false;
+        let mut locked_heading = test_missile(flight, 1, Vec3::ZERO, Vec3::NEG_Z, None);
+        flight.follow_bullet_vel = true;
+        let mut velocity_heading = test_missile(flight, 2, Vec3::ZERO, Vec3::NEG_Z, None);
+        for _ in 0..5 {
+            locked_heading.step_tick(None);
+            velocity_heading.step_tick(None);
+        }
+        let a = Vec3::new(locked_heading.velocity.x, 0.0, locked_heading.velocity.z).length();
+        let b = Vec3::new(velocity_heading.velocity.x, 0.0, velocity_heading.velocity.z).length();
+        assert!(a > b + 1e-3, "fixed heading {a} should exceed velocity heading {b}");
+    }
+
+    // `StdActID` +0x40: straight action ignores the target.
+    #[test]
+    fn missile_std_act_straight_ignores_target() {
+        let mut flight = missile_test_flight();
+        flight.std_act = MissileAction::Straight;
+        flight.lock_dist = 800.0;
+        flight.lock_ang_deg = 180.0;
+        flight.trace_dist = 800.0;
+        flight.trace_ang_deg = 180.0;
+        flight.trace_turn_deg_s = 1440.0;
+        let mut missile = test_missile(flight, 1, Vec3::ZERO, Vec3::NEG_Z, None);
+        for _ in 0..5 {
+            missile.step_tick(Some(Vec3::new(50.0, 0.0, -20.0)));
+        }
+        assert_eq!(missile.action, MissileAction::Straight);
+        assert!(missile.velocity.x.abs() < 1e-5);
+    }
+
+    // `bShootable` +0x04 / `bCanGoWater` +0x05 / `bInterceptable` +0x07 are
+    // copied from BULLET_MISSILE_ST.
+    #[test]
+    fn missile_flag_bytes_are_read_from_bullet_row() {
+        let shootable = BULLET_BULLETMISSILE_BIN
+            .iter()
+            .find(|r| r.data.b_shootable != 0)
+            .expect("missile row with shootable");
+        let (_, _, shoot_flight, _) = flight(shootable.id, 0.0);
+        let shoot_flight = shoot_flight.expect("missile flight");
+        assert_eq!(shoot_flight.shootable, shootable.data.b_shootable != 0);
+        assert_eq!(shoot_flight.interceptable, shootable.data.b_interceptable != 0);
+
+        let water = BULLET_BULLETMISSILE_BIN
+            .iter()
+            .find(|r| r.data.b_can_go_water != 0)
+            .expect("missile row with water");
+        let (_, _, water_flight, _) = flight(water.id, 0.0);
+        assert_eq!(
+            water_flight.expect("missile flight").can_go_water,
+            water.data.b_can_go_water != 0
+        );
     }
 }

@@ -15,7 +15,7 @@ use glam::Vec3;
 
 use acvd_data::generated::bullet::BULLET_BULLETEXPLOSION_BIN;
 
-use crate::collision::{Collision, RayFilter};
+use crate::collision::{Collision, GroundSurface, RayFilter};
 use crate::damage::{self, DamageType, HitResult};
 use crate::events::{SimEvent, WeaponSlot};
 use crate::ids::{NetId, ProjectileId, PropId};
@@ -806,7 +806,16 @@ impl SimWorld {
                 .filter(|ac| ac.alive)
                 .map(|ac| ac.position + Vec3::Y * 4.5);
             let prev = missile.position;
-            let Some((delta, _ignited)) = missile.step_tick(target_pos) else {
+            let step = missile.step_tick(target_pos);
+            if missile.pending_fire > 0 {
+                self.spawn_split_children(&missile, prev, tick);
+            }
+            let Some((delta, _ignited)) = step else {
+                if missile.detonate {
+                    if let Some(blast) = missile.blast.clone() {
+                        self.apply_blast(&blast, prev, missile.owner, None, tick, events);
+                    }
+                }
                 events.push(SimEvent::ProjectileExpire {
                     projectile: id,
                     position: prev,
@@ -818,7 +827,14 @@ impl SimWorld {
                 .flight
                 .proximity_fuse_range
                 .max(missile.flight.hit_radius.min(2.0));
-            let terrain = collision.raycast_with_prop(prev, next, RayFilter::Bullet);
+            let mut terrain = collision.raycast_with_surface(prev, next, RayFilter::Bullet);
+            if let Some((_, _, _, _, surface)) = terrain {
+                if missile.flight.can_go_water
+                    && matches!(surface, GroundSurface::Water | GroundSurface::BottomWater)
+                {
+                    terrain = None;
+                }
+            }
             let mut best_target: Option<(f32, NetId, Vec3)> = None;
             for (target_id, target) in &self.acs {
                 if *target_id == missile.owner
@@ -843,7 +859,7 @@ impl SimWorld {
                 }
             }
             if let Some((t_hit, target, pos)) = best_target {
-                if terrain.is_none_or(|(t_g, _, _, _)| t_hit <= t_g) {
+                if terrain.is_none_or(|(t_g, _, _, _, _)| t_hit <= t_g) {
                     let (power, recoil) = missile.effective_damage();
                     events.push(SimEvent::ProjectileHit {
                         projectile: id,
@@ -863,10 +879,11 @@ impl SimWorld {
                     if let Some(blast) = missile.blast.clone() {
                         self.apply_blast(&blast, pos, missile.owner, Some(target), tick, events);
                     }
+                    self.hit_bullet_at(&missile, pos, Some(target), tick, events);
                     continue;
                 }
             }
-            if let Some((_, at, _, prop_id)) = terrain {
+            if let Some((_, at, _, prop_id, _)) = terrain {
                 if let Some(prop_id) = prop_id {
                     let (power, _) = missile.effective_damage();
                     if self
@@ -886,10 +903,136 @@ impl SimWorld {
                 if let Some(blast) = missile.blast.clone() {
                     self.apply_blast(&blast, at, missile.owner, None, tick, events);
                 }
+                self.hit_bullet_at(&missile, at, None, tick, events);
                 continue;
             }
             missile.position = next;
             self.missiles.insert(id, missile);
+        }
+        self.step_interceptions(tick, events);
+    }
+
+    /// Spawns `ShootBulletID` sub-munitions for the close/shoot action.
+    fn spawn_split_children(&mut self, parent: &Missile, at: Vec3, _tick: Tick) {
+        let Some(split) = parent.flight.split else {
+            return;
+        };
+        let count = split.count.max(1);
+        let forward = parent.velocity.normalize_or(parent.launch_dir);
+        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(forward).normalize_or(Vec3::Y);
+        for i in 0..count {
+            let angle = std::f32::consts::TAU * f32::from(i) / f32::from(count);
+            let dir = (forward + right * angle.cos() * 0.35 + up * angle.sin() * 0.35)
+                .normalize_or(forward);
+            let id = ProjectileId(self.next_projectile);
+            self.next_projectile = self.next_projectile.wrapping_add(1);
+            let Some(mut child) = weapons::missile_from_bullet_id(
+                split.arise_id,
+                id,
+                parent.owner,
+                parent.slot,
+                at,
+                dir,
+                parent.target,
+                parent.seed.wrapping_add(i.wrapping_add(1)),
+                i,
+                count,
+            ) else {
+                continue;
+            };
+            if split.shoot_speed > 0.0 {
+                child.velocity = dir * split.shoot_speed.max(10.0);
+            }
+            self.missiles.insert(id, child);
+        }
+    }
+
+    /// `HitBulletID` (+0x6c): blast or sub-missile spawned alongside the hit.
+    fn hit_bullet_at(
+        &mut self,
+        parent: &Missile,
+        at: Vec3,
+        target: Option<NetId>,
+        tick: Tick,
+        events: &mut Vec<SimEvent>,
+    ) {
+        let bullet_id = parent.flight.hit_bullet_id;
+        if bullet_id == 0 {
+            return;
+        }
+        if let Some(blast) = weapons::impact_blast_from_bullet(bullet_id) {
+            self.apply_blast(&blast, at, parent.owner, target, tick, events);
+            return;
+        }
+        let id = ProjectileId(self.next_projectile);
+        self.next_projectile = self.next_projectile.wrapping_add(1);
+        let dir = parent.velocity.normalize_or(parent.launch_dir);
+        if let Some(child) = weapons::missile_from_bullet_id(
+            bullet_id,
+            id,
+            parent.owner,
+            parent.slot,
+            at,
+            dir,
+            parent.target,
+            parent.seed.wrapping_add(1),
+            0,
+            1,
+        ) {
+            self.missiles.insert(id, child);
+        }
+    }
+
+    /// `bShootable` (+0x04) / `bInterceptable` (+0x07) projectile-vs-projectile
+    /// interception. Missile data currently sets `bInterceptable` on nothing,
+    /// but the rule is kept for interceptor bullet rows.
+    fn step_interceptions(&mut self, _tick: Tick, events: &mut Vec<SimEvent>) {
+        let ids: Vec<ProjectileId> = self.missiles.keys().copied().collect();
+        let mut doomed: Vec<ProjectileId> = Vec::new();
+        for &attacker_id in &ids {
+            if doomed.contains(&attacker_id) {
+                continue;
+            }
+            let Some(attacker) = self.missiles.get(&attacker_id) else {
+                continue;
+            };
+            if !attacker.flight.interceptable {
+                continue;
+            }
+            let attacker_team = self.acs.get(&attacker.owner).map(|ac| ac.team);
+            for &victim_id in &ids {
+                if victim_id == attacker_id || doomed.contains(&victim_id) {
+                    continue;
+                }
+                let Some(victim) = self.missiles.get(&victim_id) else {
+                    continue;
+                };
+                if !victim.flight.shootable
+                    || victim.owner == attacker.owner
+                    || (!self.friendly_fire
+                        && attacker_team
+                            .zip(self.acs.get(&victim.owner).map(|ac| ac.team))
+                            .is_some_and(|(a, b)| a == b))
+                {
+                    continue;
+                }
+                let radius = attacker.flight.hit_radius.max(1.0)
+                    + victim.flight.hit_radius.max(1.0);
+                if attacker.position.distance_squared(victim.position) <= radius * radius {
+                    doomed.push(attacker_id);
+                    doomed.push(victim_id);
+                    break;
+                }
+            }
+        }
+        for id in doomed {
+            if let Some(missile) = self.missiles.remove(&id) {
+                events.push(SimEvent::ProjectileExpire {
+                    projectile: id,
+                    position: missile.position,
+                });
+            }
         }
     }
 
@@ -1454,6 +1597,8 @@ mod tests {
             gun,
             seed: 0,
             barrel: 0,
+            group_index: 0,
+            group_count: 1,
         };
         world
             .projectiles
