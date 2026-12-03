@@ -22,9 +22,10 @@ BUCKET_RULES = (
     ("camera/motion", re.compile(r"Camera|Cam|Motion|Filter|Blur|Shake|Behavior|PathCost")),
     ("sfx/tae", re.compile(r"Sfx|Sound|SeSet|Tae|Anim|Event|Movie|Draw|Effect")),
 )
-STATUSES = ("PADDING", "IGNORED", "WIRED", "UNWIRED")
+STATUSES = ("PADDING", "DEAD", "DEFERRED", "WIRED", "UNWIRED")
+KINDS = ("dead", "deferred")
 PLACEHOLDER_RE = re.compile(r"TODO|FIXME|placeholder|approx|guessed|HACK", re.IGNORECASE)
-IGNORE_HEADER = "struct,field,reason,evidence"
+IGNORE_HEADER = "struct,field,kind,reason,evidence"
 STRUCT_RE = re.compile(r"pub struct (\w+)\s*\{(.*?)^\}", re.S | re.M)
 FIELD_RE = re.compile(r"^\s*pub (\w+)\s*:\s*([^,]+),", re.M)
 TABLE_RE = re.compile(r"pub static \w+\s*:\s*&\[Row<(\w+)>\]\s*=\s*&\[(.*?)^\];", re.S | re.M)
@@ -81,9 +82,18 @@ def ensure_ignore(path):
 
 def load_ignore(path):
     with path.open(newline="", encoding="utf-8") as f:
-        return {((r.get("struct") or "").strip(), (r.get("field") or "").strip())
-                for r in csv.DictReader(f) if (r.get("struct") or "").strip()
-                and (r.get("field") or "").strip()}
+        ignored = {}
+        for row in csv.DictReader(f):
+            struct = (row.get("struct") or "").strip()
+            field = (row.get("field") or "").strip()
+            if not struct or not field:
+                continue
+            kind = (row.get("kind") or "").strip().lower()
+            if kind not in KINDS:
+                raise ValueError(f"{path}: {struct}.{field} has kind {kind!r}; "
+                                 f"expected one of {', '.join(KINDS)}")
+            ignored[(struct, field)] = kind
+        return ignored
 
 
 def strip_test_modules(text):
@@ -224,10 +234,11 @@ def build_audit(root):
         for field, ty in info["fields"]:
             values = [row.get(field) for row in table]
             constant = bool(table) and all(v is not None for v in values) and len(set(values)) == 1
+            kind = ignored.get((struct, field))
             if field.startswith(("pad", "reserved", "_pad")) or constant:
                 status = "PADDING"
-            elif (struct, field) in ignored:
-                status = "IGNORED"
+            elif kind:
+                status = kind.upper()
             elif field in wired:
                 status = "WIRED"
             else:
@@ -249,13 +260,14 @@ def build_audit(root):
 def format_summary(audit):
     s = audit["summary"]
     lines = [f"Param coverage: {s['structs']} structs, {s['fields']} fields, {s['rows']} rows",
-             f"{'subsystem':<20}{'fields':>7}{'pad':>7}{'ignore':>8}{'wired':>7}{'unwired':>9}"]
+             f"{'subsystem':<20}{'fields':>7}{'pad':>6}{'dead':>6}{'deferred':>9}"
+             f"{'wired':>7}{'unwired':>9}"]
     for bucket in BUCKETS:
         c = audit["buckets"][bucket]
-        lines.append(f"{bucket:<20}{sum(c.values()):>7}{c['PADDING']:>7}"
-                     f"{c['IGNORED']:>8}{c['WIRED']:>7}{c['UNWIRED']:>9}")
-    lines += [f"{'TOTAL':<20}{s['fields']:>7}{s['PADDING']:>7}{s['IGNORED']:>8}"
-              f"{s['WIRED']:>7}{s['UNWIRED']:>9}",
+        lines.append(f"{bucket:<20}{sum(c.values()):>7}{c['PADDING']:>6}"
+                     f"{c['DEAD']:>6}{c['DEFERRED']:>9}{c['WIRED']:>7}{c['UNWIRED']:>9}")
+    lines += [f"{'TOTAL':<20}{s['fields']:>7}{s['PADDING']:>6}{s['DEAD']:>6}"
+              f"{s['DEFERRED']:>9}{s['WIRED']:>7}{s['UNWIRED']:>9}",
               f"placeholder flags: {len(audit['placeholders'])} (private/audit/param_gaps.md)",
               "next: py tools\\param_coverage.py --next <subsystem>"]
     return "\n".join(lines)
@@ -517,7 +529,8 @@ def apply_orphans(audit, result, ignore_path, root):
         for field in fields:
             if (row["struct"], field["field"]) in existing:
                 continue
-            new.append([row["struct"], field["field"], "table-level orphan (never loaded on 360)",
+            new.append([row["struct"], field["field"], "dead",
+                        "table-level orphan (never loaded on 360)",
                         orphan_evidence(row, result["evidence"], offsets, field["field"])])
     if new:
         with ignore_path.open("a", newline="", encoding="utf-8") as f:
@@ -531,8 +544,8 @@ def write_outputs(audit, root):
     (out / "param_gaps.json").write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
     s = audit["summary"]
     md = ["# PARAM coverage gaps", "", f"- structs: {s['structs']}",
-          f"- fields: {s['fields']} (PADDING {s['PADDING']}, IGNORED {s['IGNORED']}, "
-          f"WIRED {s['WIRED']}, UNWIRED {s['UNWIRED']})",
+          f"- fields: {s['fields']} (PADDING {s['PADDING']}, DEAD {s['DEAD']}, "
+          f"DEFERRED {s['DEFERRED']}, WIRED {s['WIRED']}, UNWIRED {s['UNWIRED']})",
           f"- table rows parsed: {s['rows']}", ""]
     for bucket in BUCKETS:
         c = audit["buckets"][bucket]

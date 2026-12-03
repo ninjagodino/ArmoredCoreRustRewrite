@@ -17,6 +17,7 @@ pub struct BulletTestSt {
     pub used_w: f32,
     pub ignored_q: u16,
     pub dead_v: i32,
+    pub deferred_v: f32,
 }
 pub struct BulletBatchSt {
     pub batch_a: f32,
@@ -24,8 +25,8 @@ pub struct BulletBatchSt {
     pub batch_c: f32,
 }
 pub static PARAM_BULLETTEST_BIN: &[Row<BulletTestSt>] = &[
-    Row { id: 0, name: "a", data: BulletTestSt { pad_x: 0.0, reserved_y: 0, constant_z: 7, used_w: 1.0, ignored_q: 2, dead_v: -3 } },
-    Row { id: 1, name: "b", data: BulletTestSt { pad_x: 0.0, reserved_y: 0, constant_z: 7, used_w: 5.5, ignored_q: 4, dead_v: 9 } },
+    Row { id: 0, name: "a", data: BulletTestSt { pad_x: 0.0, reserved_y: 0, constant_z: 7, used_w: 1.0, ignored_q: 2, dead_v: -3, deferred_v: 1.0 } },
+    Row { id: 1, name: "b", data: BulletTestSt { pad_x: 0.0, reserved_y: 0, constant_z: 7, used_w: 5.5, ignored_q: 4, dead_v: 9, deferred_v: 2.0 } },
 ];
 pub static PARAM_BULLETBATCH_BIN: &[Row<BulletBatchSt>] = &[
     Row { id: 0, name: "c", data: BulletBatchSt { batch_a: 1.0, batch_b: 2.0, batch_c: 3.0 } },
@@ -67,7 +68,9 @@ class ParamCoverageTest(unittest.TestCase):
         (self.root / "crates/acvd-sim/src/lib.rs").write_text(
             PRODUCTION, encoding="utf-8")
         (self.root / "sheets/param_ignore.csv").write_text(
-            "struct,field,reason,evidence\nBulletTestSt,ignored_q,debug only,0x82123456\n",
+            "struct,field,kind,reason,evidence\n"
+            "BulletTestSt,ignored_q,dead,debug only,0x82123456\n"
+            "BulletTestSt,deferred_v,deferred,status system unbuilt,0x82123457\n",
             encoding="utf-8")
         (self.root / "private/dump").mkdir(parents=True)
         (self.root / "private/dump/system_paramlist.xml").write_bytes(
@@ -91,8 +94,17 @@ class ParamCoverageTest(unittest.TestCase):
         self.assertEqual(self.status("reserved_y"), "PADDING")
         self.assertEqual(self.status("constant_z"), "PADDING")
         self.assertEqual(self.status("used_w"), "WIRED")
-        self.assertEqual(self.status("ignored_q"), "IGNORED")
+        self.assertEqual(self.status("ignored_q"), "DEAD")
+        self.assertEqual(self.status("deferred_v"), "DEFERRED")
         self.assertEqual(self.status("dead_v"), "UNWIRED")
+
+    def test_ignore_kind_is_strict(self):
+        bad = self.root / "sheets/param_ignore.csv"
+        bad.write_text("struct,field,kind,reason,evidence\n"
+                       "BulletTestSt,ignored_q,ignored,old schema,0x82123456\n",
+                       encoding="utf-8")
+        with self.assertRaises(ValueError):
+            pc.load_ignore(bad)
 
     def test_cfg_test_code_is_stripped(self):
         self.assertEqual(self.status("dead_v"), "UNWIRED")
@@ -155,7 +167,7 @@ class ParamCoverageTest(unittest.TestCase):
         self.assertEqual(pc.apply_orphans(self.audit, result, ignore, self.root), 3)
         self.assertEqual(pc.apply_orphans(self.audit, result, ignore, self.root), 0)
         text = ignore.read_text(encoding="utf-8")
-        self.assertIn("BulletBatchSt,batch_a", text)
+        self.assertIn("BulletBatchSt,batch_a,dead", text)
         self.assertIn("table-level orphan", text)
         self.assertNotIn("BulletBatchSt,pad", text)
         self.assertNotIn("BulletTestSt,dead_v", text)
@@ -164,6 +176,11 @@ class ParamCoverageTest(unittest.TestCase):
         text = pc.format_summary(self.audit)
         self.assertLessEqual(len(text.splitlines()), 40)
         self.assertIn("TOTAL", text)
+        self.assertIn("dead", text)
+        self.assertIn("deferred", text)
+        self.assertNotIn("ignore", text)
+        self.assertEqual(self.audit["summary"]["DEAD"], 1)
+        self.assertEqual(self.audit["summary"]["DEFERRED"], 1)
 
     def test_placeholder_scan(self):
         hits = self.audit["placeholders"]
@@ -176,7 +193,7 @@ class ParamCoverageTest(unittest.TestCase):
             root = Path(other)
             pc.build_audit(root)
             self.assertEqual((root / "sheets/param_ignore.csv").read_text().strip(),
-                             "struct,field,reason,evidence")
+                             "struct,field,kind,reason,evidence")
 
 
 class SyncSymbolsTest(unittest.TestCase):
