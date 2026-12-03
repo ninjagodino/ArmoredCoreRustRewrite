@@ -11,7 +11,10 @@
 
 use acvd_data::find;
 use acvd_data::generated::ac_unit::AcAssemblyDesignSt;
-use acvd_data::generated::ai::AIRESOURCE_AI_AC_WEAPON_CHIP_PARAMETER_BIN;
+use acvd_data::generated::ai::{
+    AIRESOURCE_AI_AC_WEAPON_CHIP_PARAMETER_BIN, AIRESOURCE_AICOMMONPARAM_BIN,
+    AIRESOURCE_ATKPATHCOSTCALCPARAM_BIN, AtkPathCostCalcParam,
+};
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::enemy::{
     ENEMY_ENEMYBASICPARAM_BIN, ENEMY_ENEMYCOMMON_BIN, ENEMY_ENEMYHERIBEHAVIORPARAM_BIN,
@@ -73,6 +76,71 @@ fn chip_for_gun(gun: &Gun) -> EnemyWeaponChip {
     find(AIRESOURCE_AI_AC_WEAPON_CHIP_PARAMETER_BIN, row)
         .map(|r| EnemyWeaponChip::from_row(&r.data))
         .unwrap_or_default()
+}
+
+/// `ATK_PATH_COST_CALC_PARAM` edge-cost model.
+///
+/// The 360 AI reads `AiCommonParamSt.PathCostCalcParamID` (+0x8a) through the
+/// accessor at `0x8239f548`; `0x823f9be0` rows are keyed by that id via
+/// `0x82330c68(nav_mgr, 0x58, id)`, and `0x823f7f70` copies the five floats to
+/// path +0x54. The terminal edge cost is `0x823f22e8`:
+/// `cost = sqrt(dx^2+dz^2) * VerticalCostRate
+///        + OnWaterCostScale * abs(dir.y) * dy`, then multiplied by `SkyCost`
+/// for node class 2 (`0x823f23dc`) or `GroundCost` for class 1
+/// (`0x823f2400`). `HorizontalCostRate` is 1.0 in every shipped row and not
+/// read by this edge function.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtkPathCost {
+    pub vertical_cost_rate: f32,
+    pub on_water_cost_scale: f32,
+    pub sky_cost: f32,
+    pub ground_cost: f32,
+}
+
+impl AtkPathCost {
+    fn from_row(row: &AtkPathCostCalcParam) -> Self {
+        Self {
+            vertical_cost_rate: row.vertical_cost_rate,
+            on_water_cost_scale: row.on_water_cost_scale,
+            sky_cost: row.sky_cost,
+            ground_cost: row.ground_cost,
+        }
+    }
+
+    /// `0x823f22e8` edge cost in metres (FLVER axes). `sky_node` selects the
+    /// class-2 `SkyCost` multiplier; otherwise the class-1 `GroundCost` applies.
+    pub fn edge_cost(&self, from: Vec3, to: Vec3, sky_node: bool) -> f32 {
+        let d = to - from;
+        let len = d.length();
+        let dir_y = if len > 1e-6 { d.y / len } else { 0.0 };
+        let horizontal = (d.x * d.x + d.z * d.z).sqrt();
+        let base =
+            horizontal * self.vertical_cost_rate + self.on_water_cost_scale * dir_y.abs() * d.y;
+        base * if sky_node {
+            self.sky_cost
+        } else {
+            self.ground_cost
+        }
+    }
+}
+
+/// Resolves the ATK path-cost row for an enemy: its `EnemyCommonSt` id selects
+/// `AiCommonParamSt` row `10000 + id` (e.g. `e0010` -> `10010`), whose
+/// `path_cost_calc_param_id` (+0x8a) is `2000..=2005` only for ATK-MT/ATK3
+/// drivers. AC and ESCAPE path costs use their own tables, so this returns
+/// `None` for ids like `1000`.
+pub fn atk_path_cost_for(enemy_param_id: u32) -> Option<AtkPathCost> {
+    let common = find(AIRESOURCE_AICOMMONPARAM_BIN, 10_000 + enemy_param_id)?;
+    let id = u32::from(common.data.path_cost_calc_param_id);
+    find(AIRESOURCE_ATKPATHCOSTCALCPARAM_BIN, id).map(|r| AtkPathCost::from_row(&r.data))
+}
+
+/// Approximate 360 `path +0x10` node class: a waypoint above the ground below
+/// it is a sky node, everything else uses the ground multiplier.
+fn nav_node_is_sky(collision: &Collision, pos: Vec3) -> bool {
+    collision
+        .ground_below(pos + Vec3::Y * RAY_HALF)
+        .is_some_and(|g| pos.y > g + 1.5)
 }
 
 fn xorshift_f32(state: &mut u32) -> f32 {
@@ -243,6 +311,9 @@ pub struct EnemyAi {
     pub nav_index: usize,
     pub nav_repath_timer: f32,
     pub nav_last_goal: Vec3,
+    /// `ATK_PATH_COST_CALC_PARAM` row selected by this enemy's
+    /// `AiCommonParamSt.PathCostCalcParamID` (+0x8a); `None` for AC path costs.
+    pub path_cost: Option<AtkPathCost>,
 }
 
 impl EnemyAi {
@@ -440,6 +511,7 @@ impl EnemyAi {
             nav_index: 0,
             nav_repath_timer: 0.0,
             nav_last_goal: Vec3::ZERO,
+            path_cost: atk_path_cost_for(param_id),
         }
     }
 
@@ -548,6 +620,7 @@ impl EnemyAi {
             nav_index: 0,
             nav_repath_timer: 0.0,
             nav_last_goal: Vec3::ZERO,
+            path_cost: None,
         }
     }
 
@@ -1210,6 +1283,28 @@ impl EnemyAi {
             self.nav_index = 0;
             self.nav_last_goal = goal;
             self.nav_repath_timer = 0.75;
+        }
+
+        // `0x823f22e8` weighs every ATK nav edge by the row's cost fields. Skip
+        // an intermediate waypoint when the LOS-clear shortcut to the next one
+        // is cheaper than routing through it.
+        if let Some(cost) = self.path_cost {
+            while self.nav_index + 1 < self.nav_path.len() {
+                let wp = self.nav_path[self.nav_index];
+                let next = self.nav_path[self.nav_index + 1];
+                if !collision.has_los(chest, next + Vec3::Y * 3.0, RayFilter::AiLos) {
+                    break;
+                }
+                let wp_sky = nav_node_is_sky(collision, wp);
+                let next_sky = nav_node_is_sky(collision, next);
+                let through = cost.edge_cost(pos, wp, wp_sky) + cost.edge_cost(wp, next, next_sky);
+                let direct = cost.edge_cost(pos, next, next_sky);
+                if direct < through {
+                    self.nav_index += 1;
+                } else {
+                    break;
+                }
+            }
         }
 
         // Advance past waypoints within 6 m XZ.
@@ -2012,5 +2107,52 @@ mod tests {
             routed.length() > 5.0 && routed.is_finite(),
             "routed velocity should maintain movement speed: {routed}"
         );
+    }
+
+    // `AiCommonParamSt.PathCostCalcParamID` (+0x8a) is read by `0x8239f548`;
+    // `0x823f9be0` fetches the ATK table through `0x82330c68(nav, 0x58, id)`.
+    #[test]
+    fn atk_path_cost_follows_the_ai_common_path_cost_id() {
+        let common = find(AIRESOURCE_AICOMMONPARAM_BIN, 10010).expect("e0010 AI common row");
+        assert_eq!(common.data.path_cost_calc_param_id, 2000);
+        let basic = atk_path_cost_for(10).expect("e0010 -> ATK row 2000");
+        assert_eq!(basic.vertical_cost_rate, 100.0);
+        assert_eq!(basic.on_water_cost_scale, 99999.0);
+        assert_eq!(basic.sky_cost, 2.0);
+        assert_eq!(basic.ground_cost, 1.0);
+        // e0020 重装型 uses ATK row 2002 (level pathing, no sky penalty).
+        assert_eq!(
+            find(AIRESOURCE_AICOMMONPARAM_BIN, 10020)
+                .expect("e0020 AI common row")
+                .data
+                .path_cost_calc_param_id,
+            2002
+        );
+        let heavy = atk_path_cost_for(20).expect("e0020 -> ATK row 2002");
+        assert_eq!(heavy.vertical_cost_rate, 1.0);
+        assert_eq!(heavy.sky_cost, 1.0);
+        // SNP-MT/Def-MT pick 1000 (AC path cost), which is a different table.
+        assert!(atk_path_cost_for(110).is_none());
+    }
+
+    // Terminal ATK edge cost at `0x823f22e8`:
+    // f13 = sqrt(dx^2+dz^2); cost = f13 * VerticalCostRate
+    //   + OnWaterCostScale * abs(normalized dir.y) * dy;
+    // class 2 multiplies by SkyCost (`0x823f23dc`), class 1 by GroundCost
+    // (`0x823f2400`).
+    #[test]
+    fn atk_path_edge_cost_matches_0x823f22e8() {
+        let cost = atk_path_cost_for(10).expect("ATK row 2000");
+        let from = Vec3::ZERO;
+        let to = Vec3::new(3.0, 4.0, 0.0);
+        // sqrt(3^2+0^2)*100 = 300; 99999*(4/5)*4 = 319996.8; sum 320296.8.
+        let ground = cost.edge_cost(from, to, false);
+        assert!(
+            (ground - 320_296.8).abs() < 0.5,
+            "ground edge cost {ground}"
+        );
+        // Sky node class 2 uses SkyCost 2.0.
+        let sky = cost.edge_cost(from, to, true);
+        assert!((sky - 640_593.6).abs() < 1.0, "sky edge cost {sky}");
     }
 }
