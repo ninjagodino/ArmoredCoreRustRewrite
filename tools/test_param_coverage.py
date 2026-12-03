@@ -98,6 +98,31 @@ class ParamCoverageTest(unittest.TestCase):
         self.assertEqual(self.status("dead_v"), "UNWIRED")
         self.assertEqual(self.status("used_w"), "WIRED")
 
+    def test_cfg_test_use_does_not_hide_production(self):
+        with tempfile.TemporaryDirectory() as other:
+            root = Path(other)
+            (root / "crates/acvd-data/src/generated").mkdir(parents=True)
+            (root / "crates/acvd-sim/src").mkdir(parents=True)
+            (root / "sheets").mkdir()
+            (root / "crates/acvd-data/src/generated/test.rs").write_text(
+                GENERATED, encoding="utf-8")
+            (root / "crates/acvd-sim/src/lib.rs").write_text(
+                "#[cfg(test)]\nuse crate::Thing;\n"
+                "pub fn live(x: &BulletTestSt) { let _ = x.used_w; }\n"
+                "#[cfg(test)]\nmod tests {\n"
+                "    fn t(x: &BulletTestSt) { let _ = x.dead_v; }\n}\n",
+                encoding="utf-8")
+            audit = pc.build_audit(root)
+            status = {f["field"]: f["status"] for f in audit["fields"]}
+            self.assertEqual(status["used_w"], "WIRED")
+            self.assertEqual(status["dead_v"], "UNWIRED")
+
+    def test_part_and_ctrl_structs_bucket_to_arms(self):
+        for name in ("AcCtrlParam", "AcPartStatSt", "PartsParamSt",
+                     "GrowPartsPatternParamSt", "GrowPartsBulletParamSt"):
+            self.assertEqual(pc.bucket_for(name), "arms/legs/core", name)
+        self.assertEqual(pc.bucket_for("ArmweaponAiminfo"), "weapons/bullets")
+
     def test_unwired_range_and_next_limit(self):
         dead = next(f for f in self.audit["fields"] if f["field"] == "dead_v")
         self.assertEqual(dead["range"], "-3..9")

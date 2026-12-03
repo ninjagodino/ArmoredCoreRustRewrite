@@ -163,3 +163,5 @@ addr,name,summary,evidence
 0x824808d8,AcPartsInfo_GetSpeedGrowCount,AcPartsInfo Lua getter: speed grow count = (u16 +0x24 >> 8) & 0xF.,x360dis 0x824808d8; binding thunk 0x83695f58
 0x824808e8,AcPartsInfo_GetAccuracyGrowCount,AcPartsInfo Lua getter: accuracy grow count = (u16 +0x24 >> 4) & 0xF.,x360dis 0x824808e8; binding thunk 0x83696028
 0x824e2fa0,PartsGrowGauge_bind,Script class registration for PartsGrowGauge (assemble/shop/trade performance bars).,x360dis 0x824e2fa0; string 0x8202f368; Lua assemblescene.lua:507/554/887
+0x82330dd8,GrowPartsBulletParam_row,ParamFile row getter for GROW_PARTS_BULLET_PARAM_ST (ParamFile id 0x69).,x360dis --range 0x82330dd8: mr r5,r4; li r4,0x69; b 0x82330c68; caller 0x82341080
+0x82330de8,GrowPartsBladeParam_row,ParamFile row getter for GROW_PARTS_BLADE_PARAM_ST (ParamFile id 0x6a).,x360dis --range 0x82330de8: mr r5,r4; li r4,0x6a; b 0x82330c68; caller 0x82341100

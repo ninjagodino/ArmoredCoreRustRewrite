@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUCKETS = ("weapons/bullets", "arms/legs/core", "fcs/lock", "gen/booster",
            "damage/defense", "camera/motion", "sfx/tae", "other")
 BUCKET_RULES = (
+    ("arms/legs/core", re.compile(r"^(?:GrowParts|AcCtrl|AcPart|PartsParam)")),
     ("weapons/bullets", re.compile(r"Bullet|Weapon|Armweapon|ArmAim|Missile|Blade|Atk|Aim")),
     ("fcs/lock", re.compile(r"Fcs|Lock|Radar|Scan|Target|Sight")),
     ("gen/booster", re.compile(r"^(?:Gen|Gene|Generator|Booster|Boost|AssaultArmor|PrimalArmor)")),
@@ -85,11 +86,82 @@ def load_ignore(path):
                 and (r.get("field") or "").strip()}
 
 
+def strip_test_modules(text):
+    """Drop `#[cfg(test)] mod ... { .. }` blocks only.
+
+    Splitting at the first `#[cfg(test)]` also discarded every line after a
+    test-only `use` (garage.rs line 32), which hid thousands of live accesses.
+    """
+    out, pos = [], 0
+    for match in re.finditer(r"#\[cfg\(test\)\]", text):
+        if match.start() < pos:
+            continue
+        j = match.end()
+        while True:
+            ws = re.match(r"\s*", text[j:])
+            j += ws.end()
+            if text.startswith("#[", j):
+                close = text.find("]", j)
+                if close < 0:
+                    break
+                j = close + 1
+                continue
+            if text.startswith("//", j):
+                newline = text.find("\n", j)
+                j = len(text) if newline < 0 else newline + 1
+                continue
+            break
+        if not re.match(r"mod\s+\w+", text[j:]):
+            continue
+        brace = text.find("{", j)
+        if brace < 0:
+            continue
+        depth, k, quote, escape, block_comment = 0, brace, None, False, False
+        while k < len(text):
+            c = text[k]
+            if block_comment:
+                if text.startswith("*/", k):
+                    block_comment = False
+                    k += 2
+                    continue
+            elif quote:
+                if escape:
+                    escape = False
+                elif c == "\\":
+                    escape = True
+                elif c == quote:
+                    quote = None
+            elif text.startswith("//", k):
+                newline = text.find("\n", k)
+                k = len(text) if newline < 0 else newline + 1
+                continue
+            elif text.startswith("/*", k):
+                block_comment = True
+                k += 2
+                continue
+            elif c in "\"'":
+                if c == '"' or text.startswith("'", k) and (
+                        (k + 2 < len(text) and text[k + 2] == "'")
+                        or (k + 3 < len(text) and text[k + 1] == "\\" and text[k + 3] == "'")):
+                    quote = c
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    out.append(text[pos:match.start()])
+                    pos = k + 1
+                    break
+            k += 1
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def load_production(root):
     texts, files = [], []
     for sub in ("crates/acvd-sim/src", "crates/acvd-game/src"):
         for path in sorted((root / sub).rglob("*.rs")):
-            test_free = path.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+            test_free = strip_test_modules(path.read_text(encoding="utf-8"))
             files.append((path.relative_to(root).as_posix(), test_free))
             texts.append(test_free)
     return "\n".join(texts), files
