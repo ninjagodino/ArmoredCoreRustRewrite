@@ -178,7 +178,9 @@ pub fn calculate_damage(
     // `Damage` #0 (`+0x00` = 1.0), read by `0x82984438` at `0x82984518`.
     let mid_width_pct = acvd_data::tuning("NewAcBehavior", 431).unwrap_or(30.0) as f32;
     let mid_min_rate_pct = acvd_data::tuning("NewAcBehavior", 432).unwrap_or(50.0) as f32;
-    let recoil_scale = acvd_data::tuning("Damage", 0).unwrap_or(1.0) as f32;
+    // `0x82984504 bl 0x82332018; li r4,2; bl 0x82330c38; lfs f7,0(r3); fmuls f6,f7,f30`
+    // (`0x82984518..0x82984524`): recoil is scaled by `Damage.bin` field #0.
+    let recoil_scale = DAMAGE.recoil_scale;
     let scaled_recoil = recoil * recoil_scale;
 
     // `0x827d0978`: `low = power * low_def * 0.01`, floored to 0.0 if `< 1.0`.
@@ -441,6 +443,25 @@ mod tests {
         let r_tiny = calculate_damage(DamageType::Ke, 4.0, 0.0, &def, false);
         assert!(!r_tiny.effective);
         assert_eq!(r_tiny.damage, 0.0);
+    }
+
+    #[test]
+    fn recoil_scale_reads_damage_bin_field_zero() {
+        // `0x82984438`: `0x82332018` (ParamFileMgr) -> `li r4,2` -> `0x82330c38` -> row,
+        // `lfs f7,0(r3)` at `0x82984518`, then `fmuls f6,f7,f30` at `0x82984524`.
+        assert_eq!(DAMAGE.recoil_scale, 1.0);
+        let def = DefenseProfile {
+            ke: DefenseChannel {
+                low_def: 50,
+                hi_def: 100,
+                threshold: 100,
+                stagger_threshold: 80,
+            },
+            ce: DefenseChannel::UNMITIGATED,
+            te: DefenseChannel::UNMITIGATED,
+        };
+        let r = calculate_damage(DamageType::Ke, 200.0, 700.0, &def, false);
+        assert!((r.recoil - 700.0 * DAMAGE.recoil_scale).abs() < 1e-4);
     }
 
     #[test]

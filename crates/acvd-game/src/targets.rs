@@ -1437,6 +1437,11 @@ pub fn tick(
         );
 
         let init_vel = enemy_ai.map_or(Vec3::ZERO, |a| a.velocity);
+        // `b_apply_bullet_force` (destroy-record bit 29) pushes gibs along the killing shot.
+        let impact_dir = health
+            .last_hit_from
+            .map(|from| (center - from).normalize_or_zero())
+            .unwrap_or(Vec3::ZERO);
         if let Some(asset) = health.broken_asset.as_deref() {
             crate::debris::spawn(
                 &mut commands,
@@ -1452,7 +1457,7 @@ pub fn tick(
                 crate::debris::DebrisKind::Enemy,
                 *xf,
                 init_vel,
-                Vec3::ZERO,
+                impact_dir,
             );
         }
         commands.entity(entity).try_despawn();

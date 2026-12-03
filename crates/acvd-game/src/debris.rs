@@ -10,7 +10,9 @@
 //! gravity, ground bounce, and post-settle cleanup parameters.
 
 use acvd_data::find;
-use acvd_data::generated::enemy::{PARAM_DESTROYFALL_PARAM, PARAM_DESTROYPARAM_BIN};
+use acvd_data::generated::enemy::{
+    AcvDestroyParamSt, PARAM_DESTROYFALL_PARAM, PARAM_DESTROYPARAM_BIN,
+};
 use acvd_formats::flver;
 use acvd_formats::vfs::Disc;
 use acvd_render::Packs;
@@ -184,6 +186,24 @@ struct DestroyPhysicsParams {
     spread_rand: f32,
     restitution: f32,
     rest_secs: f32,
+    /// `ACV_DESTROY_PARAM_ST.destroy_motion_type` (`+0`): `0` = no break motion
+    /// (`0x82c85974 lhz 0(row); beq skip`, `0x82c333dc cmpwi r4,0; bgt spawn`).
+    motion_enabled: bool,
+    /// `rotation_rate` (`+0x34`, 回転具合 %) written to break-record `+0xe` by `0x82d0a4c0`.
+    rotation_rate_pct: f32,
+    /// `b_spread_from_parent` (`+0x14`) written to break-record `+0x1c` bit 31 by `0x82d0a4e4`.
+    spread_from_parent: bool,
+    /// `b_apply_bullet_force` (`+0x37`) written to break-record `+0x1c` bit 29 by `0x82d0a528`.
+    apply_bullet_force: bool,
+}
+
+fn break_params(d: &AcvDestroyParamSt) -> (bool, f32, bool, bool) {
+    (
+        d.destroy_motion_type != 0,
+        f32::from(d.rotation_rate) * 0.01,
+        d.b_spread_from_parent != 0,
+        d.b_apply_bullet_force != 0,
+    )
 }
 
 fn physics_params(kind: DebrisKind) -> DestroyPhysicsParams {
@@ -194,20 +214,28 @@ fn physics_params(kind: DebrisKind) -> DestroyPhysicsParams {
                 .or_else(|| find(PARAM_DESTROYPARAM_BIN, 0))
                 .map(|r| r.data);
             match p {
-                Some(d) => DestroyPhysicsParams {
-                    rotate_deg: d.rotate_revolution,
-                    rotate_rand_deg: d.rotate_revolution_random_range,
-                    gravity: d.fall_acceleration.max(15.0),
-                    gravity_rand: d.fall_acceleration_random_range.min(25.0),
-                    spread_speed: d.spread_speed.max(8.0),
-                    spread_rand: d.spread_speed_random_range.min(24.0),
-                    restitution: (f32::from(d.recoil_rate) / 250.0).clamp(0.20, 0.42),
-                    rest_secs: if d.disp_time_on_ground > 0 {
-                        (f32::from(d.disp_time_on_ground) * 0.1).clamp(2.0, 5.0)
-                    } else {
-                        2.5
-                    },
-                },
+                Some(d) => {
+                    let (motion_enabled, rotation_rate_pct, spread_from_parent, apply_bullet_force) =
+                        break_params(&d);
+                    DestroyPhysicsParams {
+                        rotate_deg: d.rotate_revolution,
+                        rotate_rand_deg: d.rotate_revolution_random_range,
+                        gravity: d.fall_acceleration.max(15.0),
+                        gravity_rand: d.fall_acceleration_random_range.min(25.0),
+                        spread_speed: d.spread_speed.max(8.0),
+                        spread_rand: d.spread_speed_random_range.min(24.0),
+                        restitution: (f32::from(d.recoil_rate) / 250.0).clamp(0.20, 0.42),
+                        rest_secs: if d.disp_time_on_ground > 0 {
+                            (f32::from(d.disp_time_on_ground) * 0.1).clamp(2.0, 5.0)
+                        } else {
+                            2.5
+                        },
+                        motion_enabled,
+                        rotation_rate_pct,
+                        spread_from_parent,
+                        apply_bullet_force,
+                    }
+                }
                 None => DestroyPhysicsParams {
                     rotate_deg: 120.0,
                     rotate_rand_deg: 200.0,
@@ -217,6 +245,10 @@ fn physics_params(kind: DebrisKind) -> DestroyPhysicsParams {
                     spread_rand: 20.0,
                     restitution: 0.32,
                     rest_secs: 2.5,
+                    motion_enabled: true,
+                    rotation_rate_pct: 1.0,
+                    spread_from_parent: false,
+                    apply_bullet_force: false,
                 },
             }
         }
@@ -225,16 +257,24 @@ fn physics_params(kind: DebrisKind) -> DestroyPhysicsParams {
             let p = find(PARAM_DESTROYPARAM_BIN, 911).map(|r| r.data);
             let f = find(PARAM_DESTROYFALL_PARAM, 301).map(|r| r.data);
             match (p, f) {
-                (Some(d), _) => DestroyPhysicsParams {
-                    rotate_deg: d.rotate_revolution,
-                    rotate_rand_deg: d.rotate_revolution_random_range,
-                    gravity: d.fall_acceleration.clamp(25.0, 55.0),
-                    gravity_rand: d.fall_acceleration_random_range.min(25.0),
-                    spread_speed: (d.spread_speed * 0.75).clamp(10.0, 24.0),
-                    spread_rand: d.spread_speed_random_range.clamp(8.0, 18.0),
-                    restitution: (f32::from(d.recoil_rate) / 220.0).clamp(0.22, 0.42),
-                    rest_secs: 3.0,
-                },
+                (Some(d), _) => {
+                    let (motion_enabled, rotation_rate_pct, spread_from_parent, apply_bullet_force) =
+                        break_params(&d);
+                    DestroyPhysicsParams {
+                        rotate_deg: d.rotate_revolution,
+                        rotate_rand_deg: d.rotate_revolution_random_range,
+                        gravity: d.fall_acceleration.clamp(25.0, 55.0),
+                        gravity_rand: d.fall_acceleration_random_range.min(25.0),
+                        spread_speed: (d.spread_speed * 0.75).clamp(10.0, 24.0),
+                        spread_rand: d.spread_speed_random_range.clamp(8.0, 18.0),
+                        restitution: (f32::from(d.recoil_rate) / 220.0).clamp(0.22, 0.42),
+                        rest_secs: 3.0,
+                        motion_enabled,
+                        rotation_rate_pct,
+                        spread_from_parent,
+                        apply_bullet_force,
+                    }
+                }
                 (None, Some(d)) => DestroyPhysicsParams {
                     rotate_deg: d.rotate_revolution,
                     rotate_rand_deg: d.rotate_revolution_random_range,
@@ -244,6 +284,10 @@ fn physics_params(kind: DebrisKind) -> DestroyPhysicsParams {
                     spread_rand: d.spread_speed_random_range.max(8.0),
                     restitution: 0.30,
                     rest_secs: 3.0,
+                    motion_enabled: true,
+                    rotation_rate_pct: 1.0,
+                    spread_from_parent: false,
+                    apply_bullet_force: false,
                 },
                 (None, None) => DestroyPhysicsParams {
                     rotate_deg: 60.0,
@@ -254,6 +298,10 @@ fn physics_params(kind: DebrisKind) -> DestroyPhysicsParams {
                     spread_rand: 14.0,
                     restitution: 0.30,
                     rest_secs: 3.0,
+                    motion_enabled: true,
+                    rotation_rate_pct: 1.0,
+                    spread_from_parent: false,
+                    apply_bullet_force: false,
                 },
             }
         }
@@ -293,6 +341,11 @@ pub fn spawn(
     initial_vel: Vec3,
     impact_dir: Vec3,
 ) -> Option<Entity> {
+    // `0x82c85974`: `lhz 0(row)` (destroy_motion_type); zero skips the break motion entirely.
+    let params = physics_params(kind);
+    if !params.motion_enabled {
+        return None;
+    }
     let Ok((list, rig)) =
         acvd_render::rigged_model(disc, asset, &|_| acvd_render::RootPlace::IDENTITY)
     else {
@@ -392,9 +445,14 @@ pub fn spawn(
         local_centers.push(lc);
         radii.push(rad);
     }
-    let explosion_origin = center_sum / (dynamic_count as f32);
+    // `b_spread_from_parent` (break-record `+0x1c` bit 31, `0x82d0a4e4`) scatters from the
+    // rig's parent origin instead of the average gib centre.
+    let explosion_origin = if params.spread_from_parent {
+        root_xf.translation
+    } else {
+        center_sum / (dynamic_count as f32)
+    };
 
-    let params = physics_params(kind);
     let inv_bind_handle = bindposes.add(SkinnedMeshInverseBindposes::from(inv_binds));
 
     let root = commands
@@ -447,7 +505,9 @@ pub fn spawn(
             let spin_scale = if heavy { 0.42 } else { 1.0 };
 
             let speed = (params.spread_speed + hash01(s + 6) * params.spread_rand) * speed_scale;
-            let impact_push = if impact_dir.length_squared() > 1e-4 {
+            // `b_apply_bullet_force` (`+0x37` -> break-record `+0x1c` bit 29, `0x82d0a528`):
+            // pieces fly along the killing shot direction.
+            let impact_push = if params.apply_bullet_force && impact_dir.length_squared() > 1e-4 {
                 impact_dir.normalize() * (speed * 0.25)
             } else {
                 Vec3::ZERO
@@ -460,8 +520,11 @@ pub fn spawn(
                 hash01(s + 9) * 2.0 - 1.0,
             )
             .normalize_or_zero();
-            let spin_deg =
-                (params.rotate_deg + hash01(s + 10) * params.rotate_rand_deg) * spin_scale;
+            // `rotation_rate` (`+0x34`, 回転具合 %) scales the tumble speed; `0x82d0a4c0`
+            // writes it to break-record `+0xe`.
+            let spin_deg = (params.rotate_deg + hash01(s + 10) * params.rotate_rand_deg)
+                * spin_scale
+                * params.rotation_rate_pct;
             let ang_vel = spin_axis * spin_deg.to_radians();
             let gravity = params.gravity + hash01(s + 11) * params.gravity_rand;
             (vel, ang_vel, gravity)
@@ -605,6 +668,38 @@ mod tests {
     use super::*;
     use crate::collision::{Collision, Layer, Plane};
     use acvd_formats::vfs;
+
+    #[test]
+    fn destroy_param_rows_map_break_record_flags() {
+        // `0x82d0a430` writes `recoil_rate`/`rotation_rate` (+0x32/+0x34) and the
+        // `b_spread_from_parent`/`b_apply_bullet_force` bits (+0x14/+0x37) into the
+        // 8-dword break record; `0x82c85974` gates on `destroy_motion_type != 0`.
+        let enemy = find(PARAM_DESTROYPARAM_BIN, 1010).expect("row 1010").data;
+        let p = physics_params(DebrisKind::Enemy);
+        assert!(p.motion_enabled);
+        assert!((p.rotation_rate_pct - 0.60).abs() < 1e-6);
+        assert!(!p.spread_from_parent);
+        assert!(p.apply_bullet_force);
+
+        let prop = physics_params(DebrisKind::Prop);
+        // Row 911: rotation_rate 100%, no parent spread / bullet force.
+        assert!(prop.motion_enabled);
+        assert!((prop.rotation_rate_pct - 1.0).abs() < 1e-6);
+        assert!(!prop.spread_from_parent);
+        assert!(!prop.apply_bullet_force);
+
+        // Row 1020 (`景気良く吹っ飛ぶ`) is the only `b_spread_from_parent = 1` row.
+        let row = find(PARAM_DESTROYPARAM_BIN, 1020).expect("row 1020").data;
+        let (motion, rot, spread, force) = break_params(&row);
+        assert!(motion);
+        assert!((rot - 3.6).abs() < 1e-6);
+        assert!(spread);
+        assert!(!force);
+
+        let mut zeroed = enemy;
+        zeroed.destroy_motion_type = 0;
+        assert!(!break_params(&zeroed).0);
+    }
 
     #[test]
     fn gib_piece_falls_bounces_settles_and_shrinks() {
