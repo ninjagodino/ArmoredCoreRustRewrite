@@ -1277,27 +1277,95 @@ struct ClusterDef {
     drag: Curve,
 }
 
+/// The three `FXMovementAcceleration` runtime classes selected by `0x83122c70`: normal
+/// acceleration (`0x8316ad00`), the `[3]`-curve variant (`0x8316ac38`) and the path class
+/// (`0x8316c180`). All three ticks read the `[1]` acceleration curve at member `+8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MotionClass {
+    Linear,
+    Alt,
+    Path,
+}
+
 /// Node motion: action 1 moves along +Z at a random speed plus acceleration keys; action 34
 /// spins about xyz (radians per second, each times a random range); action 113 is the axial
 /// spin motion (`[10]` keys, 104.72 rad/s on f0000119/f0000137/f0000303..305) integrated over
 /// time instead of sampled at birth, so its ramped keys actually churn the flame cones.
-#[derive(Clone, Debug, Default)]
+///
+/// Action 1 (`FXMovementAcceleration`, `0x8312bb70`) reads its params at offsets 0x00, 0x04,
+/// 0x08, 0x0c, 0x10, 0x14 and 0x18: `[0]` speed range (`0x8312bbcc`), `[1]` acceleration curve
+/// (`0x8312bdc0`/`0x8316bd9c`), `[2]` acceleration scale range (`0x8316ad00` stores the
+/// evaluated value at +4, `0x8316bd9c` multiplies it into the accel curve), `[3]` the type-A
+/// transform curve, `[4]` an int clamped to `>= 0` and pushed into the path vector
+/// (`0x8312bc84`, `0x82964c10`), `[5]` a space flag tested as `== 1` (`0x8312bc6c`), and `[6]`
+/// a float that selects the path class when non-zero (`0x83122d94`). Offset 0x1c (`[7]`) is
+/// never read by the handler. `0x83122c70` then picks one of three movement classes:
+/// `0x8316ad00` (normal), `0x8316ac38` (`[3]` evaluates non-zero at t=0) or `0x8316c180`
+/// (path/`[6]`); all three ticks integrate `[1]` at their `+8` member.
+#[derive(Clone, Debug)]
 struct Motion {
     speed: (f32, f32),
     accel: Curve,
+    /// Action 1 `[2]`: sampled once per node and multiplied into the acceleration curve.
+    accel_scale: (f32, f32),
+    /// Action 1 `[3]`: type-A base-vector curve (all shipped keys start at zero).
+    accel_alt: Curve,
+    /// Action 1 `[4]`: path elements (`max(slot, 0)`); non-zero selects the path class.
+    path: u32,
+    /// Action 1 `[5]`: `== 1` routes the final position through the particle matrix
+    /// (`0x8316bfcc`/`0x8316b390`); the flat node model's translation is already composed.
+    local_space: bool,
+    /// Action 1 `[6]`: non-zero selects the path/acceleration class (`0x8316c180`).
+    accel_class: f32,
     spin: [(Curve, (f32, f32)); 3],
     /// Action 113 spin rate keys and random ranges; `[6]`/`[8]`/`[10]` in the action list.
     spin_keys: [(Curve, (f32, f32)); 3],
 }
 
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            speed: (0.0, 0.0),
+            accel: Curve::constant(0.0),
+            accel_scale: (1.0, 1.0),
+            accel_alt: Curve::constant(0.0),
+            path: 0,
+            local_space: false,
+            accel_class: 0.0,
+            spin: std::array::from_fn(|_| (Curve::constant(0.0), (0.0, 0.0))),
+            spin_keys: std::array::from_fn(|_| (Curve::constant(0.0), (0.0, 0.0))),
+        }
+    }
+}
+
 impl Motion {
+    /// The movement class `0x83122c70` selects from action 1's `[3]`/`[4]`/`[6]` values.
+    fn class(&self) -> MotionClass {
+        if self.path > 0 || self.accel_class != 0.0 {
+            MotionClass::Path
+        } else if self.accel_alt.at(0.0) != 0.0 {
+            MotionClass::Alt
+        } else {
+            MotionClass::Linear
+        }
+    }
+
     fn read(a: Option<(i32, &ParamList)>) -> Self {
         match a {
-            Some((1, l)) => Self {
-                speed: pair(l, 0),
-                accel: float_curve(param(l, 1)),
-                ..default()
-            },
+            Some((1, l)) => {
+                // `0x8312bb70` stops at offset 0x18; slot 7 is present in the file but unused.
+                let _slot7 = int(l, 7);
+                Self {
+                    speed: pair(l, 0),
+                    accel: float_curve(param(l, 1)),
+                    accel_scale: pair(l, 2),
+                    accel_alt: float_curve(param(l, 3)),
+                    path: int(l, 4).max(0) as u32,
+                    local_space: int(l, 5) == 1,
+                    accel_class: float_curve(param(l, 6)).at(0.0),
+                    ..default()
+                }
+            }
             Some((34, l)) => Self {
                 spin: [0, 2, 4].map(|i| (float_curve(param(l, i)), pair(l, i + 1))),
                 ..default()
@@ -1365,9 +1433,29 @@ fn children(l: &ParamList, i: usize) -> Vec<Arc<NodeDef>> {
         (Some(37), Some(Value::Node(id, list))) if *id != 0 => {
             node(*id, list).map(Arc::new).into_iter().collect()
         }
-        (_, Some(Value::Node(14 | 79, list))) => nodes(list),
+        // Node-list containers: 14 (8 slots), 79 (1), 87 (16, `0x8311d4e8` action 0x57 ->
+        // `li r5,0x10`), 92 (32, `0x8311d4e8` action 0x5c -> `li r5,0x20`) and 58 (node list
+        // with a 32-int weight table, e.g. f0000111 2031[0]; all weights are 1 on disc).
+        (_, Some(Value::Node(14 | 58 | 79 | 87 | 92, list))) => nodes(list),
         _ => Vec::new(),
     }
+}
+
+/// Picks the static transform and the moving offset from a node's two transform slots. The
+/// 360 stores action 35/36 (`Xf`) beside action 1 (`FXMovementAcceleration`) in either order:
+/// node 2020/2024 use slots 10/11 and 2031/2035 use slots 2/3 (f0000097 2020[10]=1 and [11]=35;
+/// f0000198 2031[2]=1 and [3]=36), and both offsets are composed.
+fn transform_pair(
+    l: &ParamList,
+    slots: [usize; 2],
+) -> (Option<(i32, &ParamList)>, Option<(i32, &ParamList)>) {
+    let xf = slots
+        .iter()
+        .find_map(|&i| action(l, i).filter(|a| matches!(a.0, 35 | 36)));
+    let motion = slots
+        .iter()
+        .find_map(|&i| action(l, i).filter(|a| matches!(a.0, 1 | 34 | 113)));
+    (xf, motion)
 }
 
 fn node(id: i32, l: &ParamList) -> Option<NodeDef> {
@@ -1425,11 +1513,27 @@ fn node(id: i32, l: &ParamList) -> Option<NodeDef> {
                 angle,
                 child: children(l, 8),
             };
-            n.xf = Xf::read(
-                action(l, 10)
-                    .filter(|a| matches!(a.0, 35 | 36))
-                    .or(action(l, 11)),
-            );
+            let (xf, motion) = transform_pair(l, [10, 11]);
+            n.xf = Xf::read(xf);
+            n.motion = Motion::read(motion);
+        }
+        2121 => {
+            // Eight child nodes followed by the action-1 movement and action-35 offset; f0002204
+            // stores the same pair (motion [8], xf [9]) under its LOD root.
+            for i in 0..8 {
+                n.children.extend(children(l, i));
+            }
+            n.motion = Motion::read(action(l, 8));
+            n.xf = Xf::read(action(l, 9));
+            (n.life, n.delay) = (tick(l, 14), tick(l, 13));
+        }
+        3000 => {
+            // Action-3 model look node: xf [5], movement [6], action-79 child list [8]
+            // (f0000727). The look itself is not wired yet.
+            (n.life, n.delay) = (tick(l, 9), tick(l, 0));
+            n.xf = Xf::read(action(l, 5));
+            n.motion = Motion::read(action(l, 6));
+            n.children = children(l, 8);
         }
         2031 | 2035 => {
             // TickPair spawner (`0x83190b70`): e.g. f0001404 walk-dust rock debris.
@@ -1444,11 +1548,9 @@ fn node(id: i32, l: &ParamList) -> Option<NodeDef> {
                 angle,
                 child: children(l, 0),
             };
-            n.xf = Xf::read(
-                action(l, 3)
-                    .filter(|a| matches!(a.0, 35 | 36))
-                    .or(action(l, 2)),
-            );
+            let (xf, motion) = transform_pair(l, [2, 3]);
+            n.xf = Xf::read(xf);
+            n.motion = Motion::read(motion);
         }
         2023 => {
             let look = action(l, 11).and_then(|(a, al)| particle_look(a, al))?;
@@ -1647,6 +1749,8 @@ struct NodeRt {
     age: f32,
     base: Affine3A,
     speed: f32,
+    /// Action-1 `[2]` acceleration scale sampled at birth (`0x8316ad00` `+4`).
+    accel_scale: f32,
     travel: f32,
     spin: Vec3,
     /// Action-113 per-axis random rate multipliers sampled at birth.
@@ -1883,6 +1987,28 @@ fn look_span(def: &NodeDef) -> f32 {
     }
 }
 
+/// One action-1 movement tick. `0x83122c70` selects the class from `[3]`/`[4]`/`[6]`, and
+/// all three ticks (`0x8316b8e8`, `0x8316bd20`, `0x8316b450`) integrate the `[1]` curve at
+/// member `+8` with the `[2]` value stored at `+4` (`0x8316bd9c`/`0x8316ba58`). The speed is
+/// the per-tick displacement (`0x8316bd20` adds the vector to the particle position).
+fn advance_motion(
+    motion: &Motion,
+    accel_scale: f32,
+    speed: &mut f32,
+    travel: &mut f32,
+    t: f32,
+    dt: f32,
+) {
+    let accel = match motion.class() {
+        MotionClass::Linear | MotionClass::Alt | MotionClass::Path => motion.accel.at(t),
+    };
+    *speed += accel * accel_scale * dt;
+    // `0x8316bfcc`: true sends the summed position through the particle matrix
+    // (`0x8316b390`) before storing; our base/spin composition already does that.
+    let _local_space = motion.local_space;
+    *travel += *speed * dt;
+}
+
 impl NodeRt {
     fn new(def: Arc<NodeDef>, rng: &mut Rng, turn: Quat, view_dist: f32) -> Self {
         if !def.lod_distances.is_empty() {
@@ -1898,6 +2024,7 @@ impl NodeRt {
         }
         let base = Affine3A::from_quat(turn) * def.xf.sample(rng);
         let speed = rng.range(def.motion.speed);
+        let accel_scale = rng.range(def.motion.accel_scale);
         let spin = Vec3::from_array([0, 1, 2].map(|i| {
             let (c, r) = &def.motion.spin[i];
             c.at(0.0) * rng.range(*r)
@@ -1925,6 +2052,7 @@ impl NodeRt {
             age: 0.0,
             base,
             speed,
+            accel_scale,
             travel: 0.0,
             spin,
             spin_key_scale,
@@ -1964,8 +2092,17 @@ impl NodeRt {
         } else {
             t < self.life && !(stop && def.stop_on_stop)
         };
-        self.speed += def.motion.accel.at(t) * dt;
-        self.travel += self.speed * dt;
+        // `0x83122c70` selects the movement class from action 1 `[3]`/`[4]`/`[6]`; all three
+        // ticks (`0x8316b8e8`, `0x8316bd20`, `0x8316b450`) integrate the `[1]` curve at `+8`,
+        // with the `[2]` value stored at `+4` as the acceleration scale.
+        advance_motion(
+            &def.motion,
+            self.accel_scale,
+            &mut self.speed,
+            &mut self.travel,
+            t,
+            dt,
+        );
         let spin_keys = Vec3::from_array([0, 1, 2].map(|i| def.motion.spin_keys[i].0.at(t)));
         self.spin_angle += spin_keys * self.spin_key_scale * dt;
         let s = self.spin * t + self.spin_angle;
@@ -4614,6 +4751,206 @@ mod tests {
         let kick = load(119);
         let m = find_spin(&kick).expect("f0000119 action-113 spin motion");
         assert!((m.spin_keys[2].0.at(0.0) - 104.72).abs() < 1e-3);
+    }
+
+    #[test]
+    fn action_1_movement_reads_every_authored_slot() {
+        // 0x8312bb70 reads action-1 params at 0x00/0x04/0x08/0x0c/0x10/0x14/0x18 and never
+        // 0x1c; 0x83122c70 selects 0x8316ad00 (normal), 0x8316ac38 ([3] non-zero at t=0) or
+        // 0x8316c180 (path/[6]); 0x8316bd20 integrates [1] with the [2] value at member +4.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        let read = |id: i32, pick: &dyn Fn(&super::Motion) -> bool| {
+            let eff = load(id);
+            let mut lists = Vec::new();
+            fn collect<'a>(pl: &'a super::ParamList, id: i32, out: &mut Vec<&'a super::ParamList>) {
+                for p in &pl.params {
+                    if let super::Value::Node(k, sub) = &p.value {
+                        if p.kind != 37 && *k == id {
+                            out.push(sub);
+                        }
+                        collect(sub, id, out);
+                    }
+                }
+            }
+            collect(&eff.params1, 1, &mut lists);
+            for a in eff.states.first().into_iter().flat_map(|s| &s.actions) {
+                collect(&a.params, 1, &mut lists);
+            }
+            lists
+                .into_iter()
+                .map(|l| super::Motion::read(Some((1, l))))
+                .find(|m| pick(m))
+                .unwrap_or_default()
+        };
+
+        // The four boost effects named by the audit: [2] is the only non-zero ignored slot.
+        for id in [119, 131, 300, 766] {
+            let m = read(id, &|_| true);
+            assert_eq!(m.speed, (0.0, 0.0), "f{id:07} [0]");
+            assert_eq!(m.accel.at(0.0), 0.0, "f{id:07} [1]");
+            assert_eq!(m.accel_scale, (1.0, 1.0), "f{id:07} [2]");
+            assert_eq!(m.accel_alt.at(0.0), 0.0, "f{id:07} [3]");
+            assert_eq!(m.path, 0, "f{id:07} [4]");
+            assert!(!m.local_space, "f{id:07} [5]");
+            assert_eq!(m.accel_class, 0.0, "f{id:07} [6]");
+            assert_eq!(m.class(), super::MotionClass::Linear);
+        }
+
+        // f0000304 carries speed 20 and [4] = -1, clamped to no path element.
+        let m = read(304, &|_| true);
+        assert_eq!(m.speed, (20.0, 20.0));
+        assert_eq!(m.path, 0, "0x8312bc84 clamps [4] with max(v, 0)");
+        assert!(!m.local_space);
+        // f0000121 sets [5] = 2 (not the == 1 that takes 0x8316bfcc's matrix branch).
+        assert!(!read(121, &|_| true).local_space);
+        // f0004024 is one of the rare [5] = 1 nodes.
+        assert!(read(4024, &|m| m.local_space).local_space);
+        // f0000010 has [1] = 0 and [3] = 100, so 0x83122d94 picks the type-A class.
+        let alt = read(10, &|m| m.accel_alt.at(0.0) != 0.0);
+        assert_eq!(alt.accel.at(0.0), 0.0);
+        assert_eq!(alt.accel_alt.at(0.0), 100.0);
+        assert_eq!(alt.speed, (55.0, 55.0));
+        assert_eq!(alt.class(), super::MotionClass::Alt);
+        // f0000037 sets [6] = 1, which selects 0x8316c180's path class.
+        let path = read(37, &|m| m.accel_class != 0.0);
+        assert_eq!(path.accel_class, 1.0);
+        assert_eq!(path.class(), super::MotionClass::Path);
+
+        // 0x8316bd9c multiplies the [1] curve by [2] and dt; doubling the scale doubles the
+        // speed loss. f0000037's other action 1 carries speed 150 and [1] = -73.5.
+        let decel = read(37, &|m| m.accel.at(0.0).abs() > 1.0);
+        assert_eq!(decel.speed, (150.0, 150.0));
+        assert_eq!(decel.path, 0, "0x8312bc84 clamps [4] = -1");
+        let mut a = (decel.speed.0, 0.0);
+        let mut b = a;
+        super::advance_motion(&decel, 1.0, &mut a.0, &mut a.1, 0.0, 0.1);
+        super::advance_motion(&decel, 2.0, &mut b.0, &mut b.1, 0.0, 0.1);
+        assert!((a.0 - 142.65).abs() < 1e-3, "scale 1 speed {}", a.0);
+        assert!((b.0 - 135.3).abs() < 1e-3, "scale 2 speed {}", b.0);
+        assert!(b.1 < a.1, "the doubled deceleration must advance less");
+
+        // f0000304's zero [1] keeps its authored 20 m/s displacement.
+        let roll = read(304, &|_| true);
+        let mut s = (roll.speed.0, 0.0);
+        super::advance_motion(&roll, 1.0, &mut s.0, &mut s.1, 0.0, 1.0 / 60.0);
+        assert!((s.1 - 20.0 / 60.0).abs() < 1e-6, "travel {}", s.1);
+    }
+
+    #[test]
+    fn action_87_container_and_transform_slot_motion_are_wired() {
+        // 0x8311d4e8 maps action 0x57 to a 16-slot node list; 2020/2024 and 2031/2035 keep
+        // action 1 beside action 35/36 in their two transform slots (f0000101, f0000111).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        fn roots(eff: &acvd_formats::ffx::Effect) -> Vec<std::sync::Arc<super::NodeDef>> {
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect()
+        }
+        fn find(
+            ns: &[std::sync::Arc<super::NodeDef>],
+            f: &dyn Fn(&super::NodeDef) -> bool,
+        ) -> Option<std::sync::Arc<super::NodeDef>> {
+            for n in ns {
+                if f(n) {
+                    return Some(n.clone());
+                }
+                if let Some(r) = find(&n.children, f) {
+                    return Some(r);
+                }
+                if let super::Kind::Spawner { child, .. } = &n.kind {
+                    if let Some(r) = find(child, f) {
+                        return Some(r);
+                    }
+                }
+            }
+            None
+        }
+        fn find_action_87(pl: &super::ParamList) -> Option<&super::ParamList> {
+            for p in &pl.params {
+                if let super::Value::Node(k, sub) = &p.value {
+                    if p.kind != 37 && *k == 87 {
+                        return Some(sub);
+                    }
+                    if let Some(r) = find_action_87(sub) {
+                        return Some(r);
+                    }
+                }
+            }
+            None
+        }
+
+        let eff = load(10);
+        let a87 = eff
+            .states
+            .first()
+            .into_iter()
+            .flat_map(|s| &s.actions)
+            .find_map(|a| find_action_87(&a.params))
+            .expect("f0000010 action 87");
+        assert_eq!(
+            a87.params.len(),
+            16,
+            "0x8311d4e8 reads 16 slots for action 0x57"
+        );
+        let rs = roots(&eff);
+        let n2101 = find(&rs, &|n| n.children.len() >= 10)
+            .expect("f0000010 action-87 list exposes the non-empty child nodes");
+        assert!(
+            find(&n2101.children, &|c| {
+                c.motion.speed == (55.0, 55.0) && c.motion.accel_alt.at(0.0) == 100.0
+            })
+            .is_some(),
+            "the action-1 node inside the action-87 container must be parsed"
+        );
+
+        // f0000097 node 2020 keeps action 1 in slot 10 and action 35 (offset y 2.6) in [11].
+        let eff = load(97);
+        let n2020 = find(&roots(&eff), &|n| n.xf.offset.y == 2.6).expect("f0000097 node 2020");
+        assert_eq!(n2020.motion.speed, (0.0, 0.0));
+        assert!(
+            (n2020.xf.offset.y - 2.6).abs() < 1e-6,
+            "slot 11 action 35 is the xf"
+        );
+
+        // f0000198 node 2031 keeps action 1 in [2] and action 36 (offset y 6) in [3].
+        let eff = load(198);
+        let n2031 = find(&roots(&eff), &|n| n.xf.offset.y == 6.0).expect("f0000198 node 2031");
+        assert_eq!(n2031.motion.speed, (0.0, 0.0));
+        assert!(
+            (n2031.xf.offset.y - 6.0).abs() < 1e-6,
+            "slot 3 action 36 is the xf"
+        );
     }
 
     #[test]

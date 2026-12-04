@@ -1,6 +1,9 @@
 action,role,slots,status,evidence
 14,node container,param-37 nodes (top-level action or a node's children slot),inferred,"top-level action of f0000300/f0001218; also the children slot of 2101 [8]"
 79,node container,one param-37 node,inferred,"top-level action of f0000440; empty children slot of most 2101 nodes"
+87,node container,16 param-37 child nodes (same role as 14/79),done,"0x8311d4e8 dispatch: action 0x57 -> li r5,0x10; f0000010 2101[8] holds 11 non-empty nodes"
+92,node container,32 param-37 child nodes,done,"0x8311d4e8 dispatch: action 0x5c -> li r5,0x20; f0005259 2101[8]"
+58,node container,"8 param-37 child nodes plus a 32-int table (all ones on disc)","partial","f0000111 2031[0]; sfx.rs reads the node slots, the all-ones table is still ignored"
 2101,static node,"[0] life s (<0 = forever) [1] stop_on_stop [3] delay [4] appearance [5] transform [6] motion [8] children",done,"0x83190798 -> 0x83190d60 (0x835): ends at age >= life (life >= 0) or stop_on_stop && stop; parent expiry stops structural children (f0000098 idle exhaust 1.0 s, f0001404 walk dust 0.083 s, f0001405 landing dust 0.167 s)"
 2102,static node,same as 2101,done,"0x83190798 -> 0x83190de0 (0x836); same slot shapes as 2101"
 2020,spawner,"[0] life [1] stop_on_stop [4] delay [5] emissions (-1 = forever) [6] interval (0 = once) [7] copies per emission [8] child node [9] emitter 4 [10]/[11] transform",done,"0x83190798 -> 0x831908fc (0x7e4); f0000120 ([5] 3, [6] 0.1667 s, [7] 1): the 360 keeps exactly three s1020 copies per emitter, born about 0.18 s apart, and spawns no more (private/xenia/glide_scale.txt / .jsonl, action 61 draw 0x82c711e0)"
@@ -12,7 +15,7 @@ action,role,slots,status,evidence
 2032,particle cluster,same as 2034,done,"0x83190798 -> 0x83190c50 (0x7f0)"
 36,transform,"offset xyz, rotation xyz (degrees), offset random xyz, rotation random xyz",inferred,"f0000300 flash offsets z 0.15 / 1.35 along the nozzle; Euler order YXZ assumed"
 35,transform,"offset xyz, rotation xyz",inferred,f0001218 2023 [14]; f0000440 10003 nodes rotate x -90
-1,node motion,"[0] speed range (81) [1] acceleration keys",inferred,all zero on the effects played so far
+1,node motion,"[0] speed range (81) [1] acceleration keys (11) [2] acceleration scale range (81) [3] type-A base curve (11) [4] path element int, clamped >= 0; > 0 selects the path class [5] space flag (== 1) [6] path-class float (non-zero selects it) [7] unused by the runtime handler",done,"0x8312bb70 action-1 handler reads offsets 0x00/0x04/0x08/0x0c/0x10/0x14/0x18 (never 0x1c); 0x83122c70 picks 0x8316ad00/0x8316ac38/0x8316c180; ticks 0x8316bd20/0x8316b8e8/0x8316b450 integrate [1] with [2] from member +4"
 10,motion,"[0] Arg(5,0) emitter/transform reference [1] speed keys (0.75 on f0000033, 1.0 on f0000121) [2] angle keys (180 or 0 deg) [3] rotation keys [4] IntKeys(1) [5]/[6]/[7] int flags [8] int flag (1 on f0000033, 0 on f0000121); 9 params",inferred,"ffxtree --params f0000033/f0000121: action 10 nested under node 2020/2024; deferred: its [0] Arg(5,0) emitter/transform reference has no structural Arg resolver in the rewrite"
 34,node motion,"[0]/[2]/[4] spin x/y/z keys, [1]/[3]/[5] random multipliers; radians per second assumed",inferred,f0000300 ignition flame spin z 5.24
 113,spin motion,"[0] FloatPair speed (1..3) [6]/[8]/[10] spin xyz keys [7]/[9]/[11] matching multiplier pairs (1.0) [12]/[13] int flags; 14 params",done,"ffxtree --params f0000119/f0000137/f0000303..305: action 113 is node 2101 slot [6] (not 2020/2024); [10] carries 104.72 rad/s (94.25 on f0000304/305); sfx::NodeRt integrates spin_angle += key.at(t) * range * dt, test action_113_axial_spin_uses_the_authored_rate"

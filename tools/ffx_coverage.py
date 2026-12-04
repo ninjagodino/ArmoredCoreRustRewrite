@@ -69,10 +69,12 @@ NODE_LAYOUTS = {
     "2102": {"actions": {4: "look_or_sparks", 5: "xf", 6: "motion"}, "children": {8}, "nodes": set()},
     "2117": {"actions": {}, "children": set(), "nodes": set(range(5))},
     "2118": {"actions": {}, "children": set(), "nodes": set(range(5))},
-    "2020": {"actions": {9: "emitter", 10: "xf", 11: "xf"}, "children": {8}, "nodes": set()},
-    "2024": {"actions": {9: "emitter", 10: "xf", 11: "xf"}, "children": {8}, "nodes": set()},
-    "2031": {"actions": {1: "emitter", 2: "xf", 3: "xf"}, "children": {0}, "nodes": set()},
-    "2035": {"actions": {1: "emitter", 2: "xf", 3: "xf"}, "children": {0}, "nodes": set()},
+    "2020": {"actions": {9: "emitter", 10: "xf|motion", 11: "xf|motion"}, "children": {8}, "nodes": set()},
+    "2024": {"actions": {9: "emitter", 10: "xf|motion", 11: "xf|motion"}, "children": {8}, "nodes": set()},
+    "2031": {"actions": {1: "emitter", 2: "xf|motion", 3: "xf|motion"}, "children": {0}, "nodes": set()},
+    "2035": {"actions": {1: "emitter", 2: "xf|motion", 3: "xf|motion"}, "children": {0}, "nodes": set()},
+    "2121": {"actions": {8: "motion", 9: "xf"}, "children": set(range(8)), "nodes": set()},
+    "3000": {"actions": {5: "xf", 6: "motion"}, "children": {8}, "nodes": set()},
     "2023": {"actions": {11: "particle_look", 12: "emitter", 13: "gravity", 14: "xf",
                          15: "motion"}, "children": {17}, "nodes": set()},
     "2032": {"actions": {0: "particle_look", 1: "emitter", 2: "gravity", 3: "xf",
@@ -671,7 +673,8 @@ def default_surface():
                        108: {1, 2, 3, 4, 5, 6, 7, 12, 13, 16, 17, 18, 19, 20, 21},
                        82: {1, 2, 3, 4, 9}},
         xf={35: {0, 1, 2, 3, 4, 5}, 36: set(range(12))},
-        motion={1: {0, 1}, 34: {0, 1, 2, 3, 4, 5}, 113: {0, 6, 7, 8, 9, 10, 11}},
+        motion={1: {0, 1, 2, 3, 4, 5, 6, 7}, 34: {0, 1, 2, 3, 4, 5},
+                113: {0, 6, 7, 8, 9, 10, 11}},
         emitter={28: {1, 3, 4, 5, 8, 9}, 30: {1, 2, 4, 5, 6, 10, 12},
                  31: {1, 2, 4, 5, 6, 9, 11}, 117: {4, 6, 7, 8, 11, 14},
                  4: {1}},
@@ -1091,7 +1094,9 @@ class Walker:
                     self.visit_action(effect, act, context + f"/a{nid}[{i}]", forced_reason)
 
     def visit_child_action(self, effect, action, context):
-        if action.id in (14, 79):
+        # 87 (16 slots) and 92 (32 slots) are the `0x8311d4e8` node-list containers; 58 is the
+        # node list with an all-ones 32-int table seen in 2031/2035 children slots.
+        if action.id in (14, 58, 79, 87, 92):
             self.c.add(effect, action, "WIRED", ["container action"], context, "container")
             ignored = _active_slots(action, {i for i, p in enumerate(action.params.params)
                                              if is_node(p) and p.kind == 37})
@@ -1101,7 +1106,7 @@ class Walker:
             self.visit_params(effect, action.params, context)
         else:
             self.mark_dropped(effect, action, context,
-                              f"child slot drops action {action.id} (only node/14/79 accepted)")
+                              f"child slot drops action {action.id} (only node/14/58/79/87/92 accepted)")
 
     def visit_node(self, effect, nid, pl, context, forced_reason=None):
         layout = NODE_LAYOUTS.get(str(nid))
@@ -1144,11 +1149,17 @@ class Walker:
 
     def handle_slot(self, effect, action, kind, context, slot, nid):
         path = context + f"/a{action.id}[{slot}]"
-        if kind == "look_or_sparks" and action.id in self.surface.sparks:
+        kinds = kind.split("|")
+        if kinds[0] == "look_or_sparks" and action.id in self.surface.sparks:
             read = SPARKS_SLOTS
             kind = "sparks"
         else:
-            read = self.surface.handler(kind, action.id)
+            read = None
+            for k in kinds:
+                read = self.surface.handler(k, action.id)
+                if read is not None:
+                    kind = k
+                    break
         if read is None:
             reason = f"action {action.id} has no {kind} handler"
             self.mark_dropped(effect, action, path, reason, kind)
