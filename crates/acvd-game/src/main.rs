@@ -80,6 +80,7 @@ mod garage;
 mod garage_assemble;
 mod hanger;
 mod haze;
+mod radial_blur;
 mod hints;
 mod hud;
 mod input;
@@ -766,6 +767,7 @@ fn main() {
     .add_plugins((
         blur::BlurPlugin,
         haze::HazePlugin,
+        radial_blur::RadialBlurPlugin { disc: disc.clone() },
         paint::PaintPlugin,
         acvd_render::menu::MenuPlugin,
         frontend::FrontendPlugin,

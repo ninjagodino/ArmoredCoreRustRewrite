@@ -90,6 +90,14 @@ const GROUND_SLIDE_SPEED: f32 = 0.25;
 /// Height clearance (m, `0x82382688` `water_y - 5.0 < ac_y`) for near-water continuous spray
 /// (`envsfxparam.bin` row 0 `water_spray_sfx_id = 1420`).
 const WATER_SPRAY_CLEARANCE: f32 = 6.0;
+/// Additive FFX are blended in display-referred space on the 360 (`Sfx_SimpleSpriteType0.fpo`
+/// / `Sfx_TracerType0.fpo`: two authored 0.5 layers add to 1.0). Bevy blends in linear HDR, so
+/// an authored 0.5 becomes `srgb_to_linear(0.5) = 0.214` and two layers only reach 0.428
+/// (about 0.68 sRGB). This gain restores the display-equivalent energy per additive layer:
+/// `2 * 0.5 * 4.25 * srgb_to_linear(0.5) = 1.82`, just past the m4000 `bloom_threshold`
+/// 0.9 * 2 = 1.8 HDR cutoff, while one 0.5 layer stays below it. Alpha-blended smoke keeps
+/// its authored linear colour and is never boosted.
+const ADDITIVE_FX_HDR_GAIN: f32 = 4.25;
 
 pub struct SfxPlugin {
     pub disc: Disc,
@@ -141,6 +149,20 @@ pub(crate) struct HazeFx {
     /// Normal-map UV phase (slots 9/10, shader `c9.x` / `c10.x`).
     pub normal_scale: Vec2,
     /// Output tint/alpha (slot 16, shader `c20`).
+    pub color: Vec4,
+}
+
+/// A live action-107 radial-blur shockwave (`FXParticleAppearance_RadialBlur`, `0x835b3658`).
+/// The [`crate::radial_blur`] pass projects the marker's world origin and applies
+/// `Sfx_BlurType1.fpo`'s 8-sample radial blur over the authored 30->60 m radius.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct RadialBlurFx {
+    /// World-space radius in metres (slots 3/4).
+    pub radius_x: f32,
+    pub radius_y: f32,
+    /// Blur strength (slot 6, 1.0 -> 0.2 -> 0 on f0000766).
+    pub strength: f32,
+    /// Authored colour/alpha (slot 5).
     pub color: Vec4,
 }
 
@@ -288,7 +310,9 @@ fn mirror(v: Vec3) -> Vec3 {
 struct MaterialKey {
     texture: Option<AssetId<Image>>,
     blend: Blend,
-    color: [u8; 4],
+    /// Full-precision float bits: overbright HDR colours must not alias onto 1.0 after a
+    /// `[u8; 4]` quantise (two distinct additive materials would share one handle).
+    color: [u32; 4],
 }
 
 #[derive(Resource)]
@@ -374,13 +398,8 @@ fn setup(
     });
 }
 
-fn quantize_rgba(c: Vec4) -> [u8; 4] {
-    [
-        (c.x.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c.y.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c.z.clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c.w.clamp(0.0, 1.0) * 255.0).round() as u8,
-    ]
+fn color_bits(c: Vec4) -> [u32; 4] {
+    [c.x.to_bits(), c.y.to_bits(), c.z.to_bits(), c.w.to_bits()]
 }
 
 fn cached_material(
@@ -393,13 +412,13 @@ fn cached_material(
     let key = MaterialKey {
         texture: texture.as_ref().map(|h| h.id()),
         blend,
-        color: quantize_rgba(color),
+        color: color_bits(color),
     };
     cache
         .entry(key)
         .or_insert_with(|| {
             materials.add(StandardMaterial {
-                base_color: srgba(color),
+                base_color: fx_color(color, blend),
                 base_color_texture: texture,
                 unlit: true,
                 alpha_mode: match blend {
@@ -872,8 +891,15 @@ enum Look {
     },
     /// Action 107 (`0x6b`): `FXParticleAppearance_RadialBlur` (360 `0x83197ba0` -> `0x831971b0`
     /// -> `0x835b3658`, `FXParticleAppearance_RadialBlur.cpp`). Post-process radial blur ring,
-    /// not a world-space additive billboard.
-    RadialBlur,
+    /// not a world-space additive billboard: `radius` is slots 3/4 (metres), `strength` slot 6,
+    /// `color` slot 5, and the [`crate::radial_blur`] pass applies the scene blur.
+    RadialBlur {
+        #[allow(dead_code)]
+        texture: i32,
+        radius: [Curve; 2],
+        strength: Curve,
+        color: ColorCurve,
+    },
     /// Action 40 ribbon trail: a camera-facing strip left by the parent's world position. Slots
     /// follow `sheets/ffx_actions.csv` row `40` (f0000134: texture s1847, 0.06 m wide, sample
     /// every 1/60 s, 1 s life, 16 segments, white alpha 0.235).
@@ -912,7 +938,12 @@ fn look(id: i32, l: &ParamList) -> Option<Look> {
             rotation: pair(l, 21),
             spin: float_curve(p(22)),
         },
-        107 => Look::RadialBlur,
+        107 => Look::RadialBlur {
+            texture: int(l, 2),
+            radius: [float_curve(p(3)), float_curve(p(4))],
+            strength: float_curve(p(6)),
+            color: color_curve(p(5)),
+        },
         61 => Look::Model {
             model: int(l, 0),
             blend: blend(int(l, 8)),
@@ -978,6 +1009,7 @@ fn ribbon_batch(
     color: &ColorCurve,
     k: f32,
     camera: Vec3,
+    blend: Blend,
 ) -> Batch {
     let mut b = Batch::default();
     let n = pts.len();
@@ -998,15 +1030,20 @@ fn ribbon_batch(
         let (_, prev) = pick(i.saturating_sub(1));
         let (_, next) = pick((i + 1).min(count - 1));
         let age = (t - st).clamp(0.0, life);
-        let mut side = (next - prev).cross(camera - p);
+        let tangent = (next - prev).normalize_or_zero();
+        // The 360 strip emitter (`0x83110dd0` / `0x83118b68`) crosses the trail tangent with
+        // the view/up tangent pair, not one camera side vector. Emit both perpendicular
+        // planes so a 0.06 m glide contrail never disappears edge-on.
+        let mut side = tangent.cross(camera - p);
         if side.length_squared() < 1e-8 {
-            side = (next - prev).cross(Vec3::Y);
+            side = tangent.cross(Vec3::Y);
         }
         if side.length_squared() < 1e-8 {
             side = Vec3::X;
         }
         let half = (width.at(age) * k).max(0.0) * 0.5;
-        let side = side.normalize() * half;
+        let side_a = side.normalize() * half;
+        let side_b = tangent.cross(side_a).normalize_or_zero() * half;
         let v = if life > 0.0 {
             (age / life).clamp(0.0, 1.0)
         } else {
@@ -1018,17 +1055,22 @@ fn ribbon_batch(
         } else {
             1.0
         };
-        let col = [c.x, c.y, c.z, c.w * a];
-        b.pos.push((p - head - side).to_array());
-        b.pos.push((p - head + side).to_array());
-        b.uv.push([0.0, v]);
-        b.uv.push([1.0, v]);
-        b.color.push(vertex_color(col));
-        b.color.push(vertex_color(col));
+        let col = vertex_color([c.x, c.y, c.z, c.w * a], blend);
+        for s in [side_a, side_b] {
+            b.pos.push((p - head - s).to_array());
+            b.pos.push((p - head + s).to_array());
+            b.uv.push([0.0, v]);
+            b.uv.push([1.0, v]);
+            b.color.push(col);
+            b.color.push(col);
+        }
     }
     for i in 0..count - 1 {
-        let a = (i * 2) as u32;
-        b.index.extend([a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+        // Four vertices per sample: two for each crossed plane.
+        let a = (i * 4) as u32;
+        b.index.extend([a, a + 1, a + 4, a + 1, a + 5, a + 4]);
+        let c = a + 2;
+        b.index.extend([c, c + 1, c + 4, c + 1, c + 5, c + 4]);
     }
     b
 }
@@ -1236,12 +1278,16 @@ struct ClusterDef {
 }
 
 /// Node motion: action 1 moves along +Z at a random speed plus acceleration keys; action 34
-/// spins about xyz (radians per second, each times a random range).
+/// spins about xyz (radians per second, each times a random range); action 113 is the axial
+/// spin motion (`[10]` keys, 104.72 rad/s on f0000119/f0000137/f0000303..305) integrated over
+/// time instead of sampled at birth, so its ramped keys actually churn the flame cones.
 #[derive(Clone, Debug, Default)]
 struct Motion {
     speed: (f32, f32),
     accel: Curve,
     spin: [(Curve, (f32, f32)); 3],
+    /// Action 113 spin rate keys and random ranges; `[6]`/`[8]`/`[10]` in the action list.
+    spin_keys: [(Curve, (f32, f32)); 3],
 }
 
 impl Motion {
@@ -1254,6 +1300,15 @@ impl Motion {
             },
             Some((34, l)) => Self {
                 spin: [0, 2, 4].map(|i| (float_curve(param(l, i)), pair(l, i + 1))),
+                ..default()
+            },
+            Some((113, l)) => Self {
+                speed: pair(l, 0),
+                spin_keys: [
+                    (float_curve(param(l, 6)), pair(l, 7)),
+                    (float_curve(param(l, 8)), pair(l, 9)),
+                    (float_curve(param(l, 10)), pair(l, 11)),
+                ],
                 ..default()
             },
             _ => Self::default(),
@@ -1594,6 +1649,10 @@ struct NodeRt {
     speed: f32,
     travel: f32,
     spin: Vec3,
+    /// Action-113 per-axis random rate multipliers sampled at birth.
+    spin_key_scale: Vec3,
+    /// Action-113 integrated axial spin angle (radians).
+    spin_angle: Vec3,
     /// Billboard roll at birth, radians.
     roll: f32,
     /// World matrix of the spawner at birth. A 2020/2024 copy keeps that frame, so a
@@ -1632,6 +1691,8 @@ struct Cx<'a, 'w, 's> {
     moves: Vec<(Entity, Transform, Option<PointLight>)>,
     /// Action-43 quads to write to their persistent marker entities.
     haze: Vec<(Entity, HazeFx)>,
+    /// Action-107 shockwave markers to write to their persistent entities.
+    blur: Vec<(Entity, RadialBlurFx)>,
     /// Animated blade hilt..tip for the melee beam/ribbon nodes.
     blade: Option<BladeSegment>,
     /// Number of non-empty world-space primitives submitted this step (test/telemetry).
@@ -1716,12 +1777,41 @@ fn srgba(c: Vec4) -> Color {
     Color::srgba(c.x, c.y, c.z, c.w)
 }
 
+/// Authored FX colour -> render colour. Additive FX are display-referred on the 360 and take
+/// the calibrated HDR gain; alpha-blended FX keep the exact sRGB-authored value so dark smoke
+/// and dust are not brightened.
+fn fx_color(c: Vec4, blend: Blend) -> Color {
+    match blend {
+        Blend::Add => {
+            let h = additive_hdr(c);
+            Color::linear_rgba(h.x, h.y, h.z, h.w)
+        }
+        Blend::Alpha => srgba(c),
+    }
+}
+
+/// Display-referred additive RGB -> linear HDR energy with the calibrated gain.
+fn additive_hdr(c: Vec4) -> Vec4 {
+    let rgb = Color::srgb(c.x.max(0.0), c.y.max(0.0), c.z.max(0.0))
+        .to_linear()
+        .to_f32_array();
+    Vec4::new(
+        rgb[0] * ADDITIVE_FX_HDR_GAIN,
+        rgb[1] * ADDITIVE_FX_HDR_GAIN,
+        rgb[2] * ADDITIVE_FX_HDR_GAIN,
+        c.w,
+    )
+}
+
 /// `AlphaMode::Add` shares Bevy's premultiplied pipeline, and the PBR shader then does the
 /// additive case itself: `src.rgb * src.a` with output alpha 0, so the blend is `src + dst`.
 /// Scaling RGB by alpha before that squares it and knocks the blue nozzle (alpha about 0.8)
 /// down while an alpha-1 orange is left at full strength.
-fn vertex_color(c: [f32; 4]) -> [f32; 4] {
-    linear(c)
+fn vertex_color(c: [f32; 4], blend: Blend) -> [f32; 4] {
+    match blend {
+        Blend::Add => additive_hdr(Vec4::from_array(c)).to_array(),
+        Blend::Alpha => linear(c),
+    }
 }
 
 fn curve_end(c: &Curve) -> f32 {
@@ -1780,7 +1870,15 @@ fn look_span(def: &NodeDef) -> f32 {
             .max(curve_end(curve9))
             .max(curve_end(curve10))
             .max(color_end(color)),
-        Look::RadialBlur => 0.0,
+        Look::RadialBlur {
+            radius,
+            strength,
+            color,
+            ..
+        } => curve_end(&radius[0])
+            .max(curve_end(&radius[1]))
+            .max(curve_end(strength))
+            .max(color_end(color)),
         Look::Ribbon { .. } => 0.0,
     }
 }
@@ -1804,6 +1902,10 @@ impl NodeRt {
             let (c, r) = &def.motion.spin[i];
             c.at(0.0) * rng.range(*r)
         }));
+        let spin_key_scale = Vec3::from_array([0, 1, 2].map(|i| {
+            let (_, r) = &def.motion.spin_keys[i];
+            rng.range(*r)
+        }));
         let roll = match &def.look {
             Some(Look::Billboard { rotation, .. }) => rng.range(*rotation),
             _ => 0.0,
@@ -1825,6 +1927,8 @@ impl NodeRt {
             speed,
             travel: 0.0,
             spin,
+            spin_key_scale,
+            spin_angle: Vec3::ZERO,
             roll,
             anchor: None,
             view_dist,
@@ -1862,7 +1966,9 @@ impl NodeRt {
         };
         self.speed += def.motion.accel.at(t) * dt;
         self.travel += self.speed * dt;
-        let s = self.spin * t;
+        let spin_keys = Vec3::from_array([0, 1, 2].map(|i| def.motion.spin_keys[i].0.at(t)));
+        self.spin_angle += spin_keys * self.spin_key_scale * dt;
+        let s = self.spin * t + self.spin_angle;
         let local = self.base
             * Affine3A::from_rotation_translation(
                 Quat::from_euler(EulerRot::YXZ, -s.y, s.x, -s.z),
@@ -2007,7 +2113,7 @@ impl NodeRt {
                 };
                 if !v.shared_material {
                     if let Some(mut m) = cx.materials.get_mut(&v.material) {
-                        m.base_color = srgba(color.at(t) * cx.intensity);
+                        m.base_color = fx_color(color.at(t) * cx.intensity, *blend);
                         let (o, s) = frames.rect(t, 0.0);
                         m.uv_transform = Affine2::from_scale_angle_translation(s, 0.0, o);
                     }
@@ -2071,7 +2177,7 @@ impl NodeRt {
                         .is_some_and(|parts| parts.iter().all(|p| uvs_in_cell(&p.uvs, s)));
                     let material = v.material.clone();
                     if let Some(mut m) = cx.materials.get_mut(&material) {
-                        m.base_color = srgba(color.at(t) * cx.intensity);
+                        m.base_color = fx_color(color.at(t) * cx.intensity, *blend);
                         m.uv_transform = if slide {
                             Affine2::from_translation(o)
                         } else {
@@ -2175,12 +2281,36 @@ impl NodeRt {
                 cx.haze.push((e, h));
                 cx.moves.push((e, Transform::from_translation(pos), None));
             }
-            Look::RadialBlur => {
+            Look::RadialBlur {
+                radius,
+                strength,
+                color,
+                ..
+            } => {
                 // Action 107 (FXParticleAppearance_RadialBlur, 0x835b3658) is a post-process
-                // ring, not a world-space card.
-                if let Some(v) = self.visual.take() {
-                    cx.despawn(v);
-                }
+                // ring, not a world-space card. The marker keeps the world origin so the
+                // screen-space pass can project it and scale the authored radius by depth.
+                let b = RadialBlurFx {
+                    radius_x: radius[0].at(t) * k,
+                    radius_y: radius[1].at(t) * k,
+                    strength: strength.at(t),
+                    color: color.at(t) * cx.intensity,
+                };
+                let e = match &self.visual {
+                    Some(v) => v.entities[0],
+                    None => {
+                        let e = cx.spawn((b,), Transform::from_translation(pos));
+                        self.visual = Some(Visual {
+                            entities: vec![e],
+                            material: Handle::default(),
+                            shared_material: true,
+                            mesh: None,
+                        });
+                        e
+                    }
+                };
+                cx.blur.push((e, b));
+                cx.moves.push((e, Transform::from_translation(pos), None));
             }
             Look::Ribbon {
                 texture,
@@ -2230,6 +2360,7 @@ impl NodeRt {
                 let fade_span = if *fade > 0.0 { *fade } else { *life };
                 let b = ribbon_batch(
                     &pts, anchor, t, *life, fade_span, *segments, width, color, k, cx.camera,
+                    *blend,
                 );
                 if self.visual.is_none() {
                     let tex = cx.lib.texture(*texture, cx.images);
@@ -2402,6 +2533,10 @@ impl NodeRt {
         let mut b = Batch::default();
         let (right, up) = (cx.camera_rot * Vec3::X, cx.camera_rot * Vec3::Y);
         let k = scale_of(world);
+        let blend = match &c.look.shape {
+            Shape::Quad { blend, .. } => *blend,
+            Shape::Model(_) => Blend::Add,
+        };
         for p in &self.particles {
             let l = &c.look;
             let size = Vec3::new(
@@ -2432,7 +2567,7 @@ impl NodeRt {
                     center - origin,
                 );
                 for part in parts.iter() {
-                    b.model(part, m, rect, color);
+                    b.model(part, m, rect, color, blend);
                 }
                 continue;
             }
@@ -2451,28 +2586,14 @@ impl NodeRt {
                 )
             };
             let q = center - origin;
-            b.quad([q - r - u, q + r - u, q + r + u, q - r + u], rect, color);
+            b.quad([q - r - u, q + r - u, q + r + u, q - r + u], rect, color, blend);
         }
         if self.batch.is_none() {
-            let (texture, blend) = match (&c.look.shape, &model) {
-                (
-                    Shape::Quad {
-                        texture: Some(id),
-                        blend,
-                    },
-                    _,
-                ) => (cx.lib.texture(*id, cx.images), *blend),
-                (
-                    Shape::Quad {
-                        texture: None,
-                        blend,
-                    },
-                    _,
-                ) => (Some(cx.lib.dot.clone()), *blend),
-                (Shape::Model(_), Some(parts)) => {
-                    (parts.first().and_then(|p| p.texture.clone()), Blend::Add)
-                }
-                _ => (None, Blend::Add),
+            let texture = match (&c.look.shape, &model) {
+                (Shape::Quad { texture: Some(id), .. }, _) => cx.lib.texture(*id, cx.images),
+                (Shape::Quad { texture: None, .. }, _) => Some(cx.lib.dot.clone()),
+                (Shape::Model(_), Some(parts)) => parts.first().and_then(|p| p.texture.clone()),
+                _ => None,
             };
             let material = cx.shared_material(texture, blend, Vec4::ONE);
             let mesh = cx.meshes.add(b.mesh());
@@ -2507,18 +2628,31 @@ struct Batch {
 }
 
 impl Batch {
-    fn quad(&mut self, corners: [Vec3; 4], (o, s): (Vec2, Vec2), color: [f32; 4]) {
+    fn quad(
+        &mut self,
+        corners: [Vec3; 4],
+        (o, s): (Vec2, Vec2),
+        color: [f32; 4],
+        blend: Blend,
+    ) {
         let i = self.pos.len() as u32;
         self.pos.extend(corners.map(|c| c.to_array()));
         self.uv.extend(
             [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
                 .map(|[u, v]| [o.x + u * s.x, o.y + v * s.y]),
         );
-        self.color.extend([vertex_color(color); 4]);
+        self.color.extend([vertex_color(color, blend); 4]);
         self.index.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
     }
 
-    fn model(&mut self, part: &Part, m: Affine3A, (o, _): (Vec2, Vec2), color: [f32; 4]) {
+    fn model(
+        &mut self,
+        part: &Part,
+        m: Affine3A,
+        (o, _): (Vec2, Vec2),
+        color: [f32; 4],
+        blend: Blend,
+    ) {
         let i = self.pos.len() as u32;
         self.pos.extend(
             part.positions
@@ -2531,7 +2665,7 @@ impl Batch {
         self.uv
             .extend(part.uvs.iter().map(|[u, v]| [u + o.x, v + o.y]));
         self.color.extend(std::iter::repeat_n(
-            vertex_color(color),
+            vertex_color(color, blend),
             part.positions.len(),
         ));
         self.index.extend(part.indices.iter().map(|&k| i + k));
@@ -2587,6 +2721,7 @@ fn simulate(
             &mut GlobalTransform,
             Option<&mut PointLight>,
             Option<&mut HazeFx>,
+            Option<&mut RadialBlurFx>,
         ),
         (With<SfxVisual>, Without<Sfx>),
     >,
@@ -2633,6 +2768,7 @@ fn simulate(
             owner: entity,
             moves: Vec::new(),
             haze: Vec::new(),
+            blur: Vec::new(),
             blade: blade.copied(),
             drawn: 0,
         };
@@ -2646,7 +2782,7 @@ fn simulate(
             live
         });
         for (e, tf, light) in std::mem::take(&mut cx.moves) {
-            if let Ok((mut t, mut g, l, _)) = visuals.get_mut(e) {
+            if let Ok((mut t, mut g, l, _, _)) = visuals.get_mut(e) {
                 *t = tf;
                 *g = GlobalTransform::from(tf);
                 if let (Some(mut l), Some(light)) = (l, light) {
@@ -2655,8 +2791,13 @@ fn simulate(
             }
         }
         for (e, haze) in std::mem::take(&mut cx.haze) {
-            if let Ok((_, _, _, Some(mut h))) = visuals.get_mut(e) {
+            if let Ok((_, _, _, Some(mut h), _)) = visuals.get_mut(e) {
                 *h = haze;
+            }
+        }
+        for (e, blur) in std::mem::take(&mut cx.blur) {
+            if let Ok((_, _, _, _, Some(mut b))) = visuals.get_mut(e) {
+                *b = blur;
             }
         }
         if nodes.is_empty() {
@@ -3499,13 +3640,15 @@ mod tests {
 
     use acvd_data::find;
     use acvd_data::generated::sfx::{PARAM_ENVSFXPARAM_BIN, PARAM_MAPSFXPARAM_BIN};
+    use bevy::color::ColorToComponents;
     use bevy::prelude::{Assets, Image, StandardMaterial, Vec2, Vec3, Vec4};
 
     use super::{
-        booster_plays, cached_material, ground_sfx_id, qb_sfx_id, qb_tae_ffx, rear_stick,
-        ribbon_batch, Blend, BoostMode, ColorCurve, Curve, GLIDE_FOOT, GLIDE_MAIN, GLIDE_SFX_SCALE,
-        GROUND_ROW_KICK, GROUND_ROW_LAND, GROUND_ROW_SLIDE, GROUND_ROW_WALK, HIGH_BOOST, KICK,
-        QB_LARGE_SCALE, QB_SHORTAGE_SCALE, WALL_JUMP,
+        additive_hdr, booster_plays, cached_material, fx_color, ground_sfx_id, qb_sfx_id,
+        qb_tae_ffx, rear_stick, ribbon_batch, vertex_color, Blend, BoostMode, ColorCurve, Curve,
+        RadialBlurFx, GLIDE_FOOT, GLIDE_MAIN, GLIDE_SFX_SCALE, GROUND_ROW_KICK, GROUND_ROW_LAND,
+        GROUND_ROW_SLIDE, GROUND_ROW_WALK, HIGH_BOOST, KICK, QB_LARGE_SCALE, QB_SHORTAGE_SCALE,
+        WALL_JUMP,
     };
     use crate::collision::GroundSurface;
 
@@ -3752,6 +3895,112 @@ mod tests {
     }
 
     #[test]
+    fn hdr_color_cache_does_not_collide_at_one() {
+        let mut cache = HashMap::new();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut images = Assets::<Image>::default();
+        let img = images.add(Image::default());
+
+        let one = cached_material(
+            &mut cache,
+            Some(img.clone()),
+            Blend::Add,
+            Vec4::new(1.0, 1.0, 1.0, 1.0),
+            &mut materials,
+        );
+        let overbright = cached_material(
+            &mut cache,
+            Some(img.clone()),
+            Blend::Add,
+            Vec4::new(2.0, 1.0, 1.0, 1.0),
+            &mut materials,
+        );
+        let translucent = cached_material(
+            &mut cache,
+            Some(img.clone()),
+            Blend::Add,
+            Vec4::new(1.0, 1.0, 1.0, 0.5),
+            &mut materials,
+        );
+        assert_ne!(
+            one.id(),
+            overbright.id(),
+            "a >1.0 HDR colour must not alias the 1.0 cache entry"
+        );
+        assert_ne!(
+            one.id(),
+            translucent.id(),
+            "alpha is part of the material key"
+        );
+        assert_eq!(materials.len(), 3);
+        let over = materials
+            .get(&overbright)
+            .expect("overbright material")
+            .base_color
+            .to_linear()
+            .to_f32_array();
+        assert!(
+            over[0] > 1.0,
+            "the cached HDR material must keep its overbright value, got {over:?}"
+        );
+
+        // Identical float bits still share one handle.
+        let again = cached_material(
+            &mut cache,
+            Some(img),
+            Blend::Add,
+            Vec4::new(2.0, 1.0, 1.0, 1.0),
+            &mut materials,
+        );
+        assert_eq!(overbright.id(), again.id());
+        assert_eq!(materials.len(), 3);
+    }
+
+    #[test]
+    fn additive_fx_layers_cross_bloom_threshold() {
+        let threshold = crate::env::bloom_hdr_threshold(acvd_formats::env::Bloom::default());
+        assert!(
+            (threshold - 1.8).abs() < 1e-5,
+            "m4000 bright-pass threshold is 0.9 * 2 = 1.8 HDR"
+        );
+
+        let layer = additive_hdr(Vec4::new(0.5, 0.5, 0.5, 1.0));
+        assert!(
+            layer.x < threshold,
+            "one authored 0.5 additive layer stays below the bright-pass cutoff"
+        );
+        assert!(
+            layer.x * 2.0 > threshold,
+            "two overlapping 0.5 additive layers must exceed {threshold}, got {}",
+            layer.x * 2.0
+        );
+
+        // The same gain reaches vertex batches and shared/dynamic materials.
+        let vertex = vertex_color([0.5, 0.5, 0.5, 1.0], Blend::Add);
+        assert!((vertex[0] - layer.x).abs() < 1e-6);
+        let material = fx_color(Vec4::new(0.5, 0.5, 0.5, 1.0), Blend::Add)
+            .to_linear()
+            .to_f32_array();
+        assert!((material[0] - layer.x).abs() < 1e-5);
+
+        // Alpha-blended smoke/dust keeps its authored linear value and is never boosted.
+        let smoke = vertex_color([0.5, 0.5, 0.5, 1.0], Blend::Alpha);
+        assert!(
+            (smoke[0] - 0.214_041_14).abs() < 1e-4,
+            "alpha FX must stay at srgb_to_linear(0.5), got {}",
+            smoke[0]
+        );
+        assert!(
+            smoke[0] * 2.0 < threshold,
+            "overlapping alpha smoke must not cross the additive bloom cutoff"
+        );
+        let smoke_color = fx_color(Vec4::new(0.5, 0.5, 0.5, 1.0), Blend::Alpha)
+            .to_linear()
+            .to_f32_array();
+        assert!((smoke_color[0] - smoke[0]).abs() < 1e-5);
+    }
+
+    #[test]
     fn circle_and_sphere_emitters_read_disc_dust_effects() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -3896,6 +4145,7 @@ mod tests {
                     owner,
                     moves: Vec::new(),
                     haze: Vec::new(),
+                    blur: Vec::new(),
                     blade: None,
                     drawn: 0,
                 };
@@ -4071,11 +4321,16 @@ mod tests {
             &color,
             1.0,
             Vec3::new(0.0, 10.0, 0.0),
+            Blend::Add,
         );
-        assert_eq!(b.pos.len(), 6, "3 samples x 2 side vertices");
-        assert_eq!(b.uv.len(), 6);
+        assert_eq!(
+            b.pos.len(),
+            12,
+            "3 samples x 2 crossed planes x 2 side vertices"
+        );
+        assert_eq!(b.uv.len(), 12);
         let width_at = |i: usize| {
-            (Vec3::from_array(b.pos[i * 2]) - Vec3::from_array(b.pos[i * 2 + 1])).length()
+            (Vec3::from_array(b.pos[i * 4]) - Vec3::from_array(b.pos[i * 4 + 1])).length()
         };
         // Width from the per-sample age, not the node's current age (which would be 0 m).
         assert!((width_at(0) - 1.0).abs() < 1e-4, "age 1.0 s -> 1 m");
@@ -4083,13 +4338,282 @@ mod tests {
         assert!((width_at(2) - 0.0).abs() < 1e-4, "age 0 s -> 0 m");
         // Alpha `1 - age / 0.5 s`, clamped: the two older samples are fully faded.
         assert!((b.color[0][3] - 0.0).abs() < 1e-4);
-        assert!((b.color[2][3] - 0.0).abs() < 1e-4);
-        assert!((b.color[4][3] - 0.8).abs() < 1e-4);
+        assert!((b.color[4][3] - 0.0).abs() < 1e-4);
+        assert!((b.color[8][3] - 0.8).abs() < 1e-4);
         // UV: U across the width, V advances with age (0 newest -> 1 oldest).
         assert_eq!(b.uv[0], [0.0, 1.0]);
         assert_eq!(b.uv[1], [1.0, 1.0]);
-        assert_eq!(b.uv[4], [0.0, 0.0]);
-        assert_eq!(b.uv[5], [1.0, 0.0]);
+        assert_eq!(b.uv[8], [0.0, 0.0]);
+        assert_eq!(b.uv[9], [1.0, 0.0]);
+    }
+
+    #[test]
+    fn two_tangent_ribbon_emits_crossed_quads() {
+        let width = Curve::constant(0.06);
+        let color = ColorCurve {
+            keys: vec![(0.0, Vec4::new(1.0, 1.0, 1.0, 1.0))],
+            step: false,
+            cyclic: false,
+        };
+        let pts = [
+            (0.0, Vec3::ZERO),
+            (0.5, Vec3::new(0.0, 0.0, -1.0)),
+            (1.0, Vec3::new(0.0, 0.0, -2.0)),
+        ];
+        let b = ribbon_batch(
+            &pts,
+            Vec3::ZERO,
+            1.0,
+            1.0,
+            0.5,
+            2,
+            &width,
+            &color,
+            1.0,
+            Vec3::new(0.0, 10.0, -1.0),
+            Blend::Add,
+        );
+        assert_eq!(b.pos.len(), 12);
+        assert_eq!(b.index.len(), 24, "2 spans x 2 planes x 2 triangles");
+
+        let tangent = Vec3::new(0.0, 0.0, -1.0);
+        for i in 0..3 {
+            let a = Vec3::from_array(b.pos[i * 4 + 1]) - Vec3::from_array(b.pos[i * 4]);
+            let c = Vec3::from_array(b.pos[i * 4 + 3]) - Vec3::from_array(b.pos[i * 4 + 2]);
+            assert!(
+                (a.length() - 0.06).abs() < 1e-5,
+                "plane A keeps the authored 0.06 m width"
+            );
+            assert!(
+                (c.length() - 0.06).abs() < 1e-5,
+                "plane B keeps the authored 0.06 m width"
+            );
+            assert!(a.dot(c).abs() < 1e-5, "the two planes are perpendicular");
+            assert!(a.dot(tangent).abs() < 1e-5, "plane A is tangent to the trail");
+            assert!(c.dot(tangent).abs() < 1e-5, "plane B is tangent to the trail");
+            assert!(
+                a.normalize().cross(c.normalize()).length() > 0.9,
+                "the width axes are genuinely crossed, not parallel"
+            );
+        }
+        // Both planes are indexed; neither is a leftover duplicate strip.
+        assert!(b.index.iter().any(|&i| i % 4 < 2));
+        assert!(b.index.iter().any(|&i| i % 4 >= 2));
+    }
+
+    #[test]
+    fn radial_blur_action_107_emits_and_decays() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f0000766.ffx", super::EFFECTS))
+            .expect("f0000766 ffx entry");
+        let eff = acvd_formats::ffx::read(&bytes).expect("parse f0000766");
+        let roots: Vec<_> = super::nodes(&eff.params1)
+            .into_iter()
+            .chain(
+                eff.states
+                    .first()
+                    .into_iter()
+                    .flat_map(|s| &s.actions)
+                    .flat_map(|a| super::nodes(&a.params)),
+            )
+            .collect();
+        fn find_radial<'a>(ns: &'a [std::sync::Arc<super::NodeDef>]) -> Option<&'a super::Look> {
+            for n in ns {
+                if let Some(l @ super::Look::RadialBlur { .. }) = &n.look {
+                    return Some(l);
+                }
+                if let Some(l) = find_radial(&n.children) {
+                    return Some(l);
+                }
+            }
+            None
+        }
+        let Some(super::Look::RadialBlur {
+            radius,
+            strength,
+            color,
+            ..
+        }) = find_radial(&roots)
+        else {
+            panic!("f0000766 must parse an action-107 radial blur node");
+        };
+        assert!((radius[0].at(0.0) - 30.0).abs() < 1e-4);
+        assert!((radius[1].at(0.0) - 30.0).abs() < 1e-4);
+        assert!((radius[0].at(0.083) - 60.0).abs() < 1e-3);
+        assert!((radius[1].at(0.083) - 60.0).abs() < 1e-3);
+        assert!((strength.at(0.0) - 1.0).abs() < 1e-4);
+        assert!((strength.at(0.017) - 0.2).abs() < 1e-4);
+        assert!((strength.at(0.083) - 0.0).abs() < 1e-4);
+        assert!((color.at(0.0).w).abs() < 1e-4, "alpha ramps in from 0");
+        assert!((color.at(0.017).w - 1.0).abs() < 1e-4);
+        assert!((color.at(0.083).w).abs() < 1e-4, "alpha ramps out");
+
+        // Step the parsed effect in a headless World: the first tick emits the marker with the
+        // authored radius, and the 0.083 s node despawns it.
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(Assets::<bevy::prelude::Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(Assets::<Image>::default());
+        let mut lib = super::Library {
+            disc: disc.clone(),
+            effects: HashMap::new(),
+            textures: HashMap::new(),
+            models: HashMap::new(),
+            shared_materials: HashMap::new(),
+            packs: acvd_render::Packs::default(),
+            quad: world
+                .resource_mut::<Assets<bevy::prelude::Mesh>>()
+                .add(bevy::prelude::Rectangle::new(1.0, 1.0)),
+            haze: world
+                .resource_mut::<Assets<bevy::prelude::Mesh>>()
+                .add(bevy::prelude::Rectangle::new(1.0, 1.0)),
+            dot: world.resource_mut::<Assets<Image>>().add(Image::default()),
+            seed: 0x2545_f491,
+        };
+        let mut rng = super::Rng(0x1234_5679);
+        let mut nodes: Vec<_> = roots
+            .iter()
+            .map(|d| {
+                super::NodeRt::new(
+                    d.clone(),
+                    &mut rng,
+                    bevy::prelude::Quat::IDENTITY,
+                    f32::INFINITY,
+                )
+            })
+            .collect();
+        let owner = world.spawn_empty().id();
+        let mut seen_radius = 0.0_f32;
+        let mut first_markers = 0;
+        let mut last_markers = 0;
+        for tick in 0..8 {
+            let mut meshes = world
+                .remove_resource::<Assets<bevy::prelude::Mesh>>()
+                .unwrap();
+            let mut materials = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
+            let mut images = world.remove_resource::<Assets<Image>>().unwrap();
+            let mut commands = world.commands();
+            {
+                let mut cx = super::Cx {
+                    commands: &mut commands,
+                    lib: &mut lib,
+                    meshes: &mut meshes,
+                    materials: &mut materials,
+                    images: &mut images,
+                    intensity: 1.0,
+                    camera: bevy::prelude::Vec3::ZERO,
+                    camera_rot: bevy::prelude::Quat::IDENTITY,
+                    owner,
+                    moves: Vec::new(),
+                    haze: Vec::new(),
+                    blur: Vec::new(),
+                    blade: None,
+                    drawn: 0,
+                };
+                nodes.retain_mut(|n| {
+                    let live =
+                        n.step(bevy::math::Affine3A::IDENTITY, 1.0 / 60.0, false, &mut rng, &mut cx);
+                    if !live {
+                        n.clear(&mut cx);
+                    }
+                    live
+                });
+                for (_, b) in &cx.blur {
+                    seen_radius = seen_radius.max(b.radius_x);
+                }
+            }
+            world.flush();
+            let markers = world.query::<&RadialBlurFx>().iter(&world).count();
+            if tick == 0 {
+                first_markers = markers;
+            }
+            last_markers = markers;
+            world.insert_resource(meshes);
+            world.insert_resource(materials);
+            world.insert_resource(images);
+        }
+        assert_eq!(first_markers, 1, "action 107 emits one shockwave marker");
+        assert!(
+            seen_radius >= 30.0,
+            "the marker carries the authored 30 m radius, got {seen_radius}"
+        );
+        assert_eq!(
+            last_markers, 0,
+            "the 0.083 s action-107 node must despawn its marker"
+        );
+    }
+
+    #[test]
+    fn action_113_axial_spin_uses_the_authored_rate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            let eff = acvd_formats::ffx::read(&bytes).expect("parse ffx");
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect::<Vec<_>>()
+        };
+        fn find_spin(ns: &[std::sync::Arc<super::NodeDef>]) -> Option<&super::Motion> {
+            for n in ns {
+                if n.motion.spin_keys[2].0.at(0.2).abs() > 1.0 {
+                    return Some(&n.motion);
+                }
+                if let Some(m) = find_spin(&n.children) {
+                    return Some(m);
+                }
+                if let super::Kind::Spawner { child, .. } = &n.kind {
+                    if let Some(m) = find_spin(child) {
+                        return Some(m);
+                    }
+                }
+            }
+            None
+        }
+
+        // f0000303 (ac_qb_normal) ramps 0 -> 104.72 rad/s between 0.133 s and 0.2 s.
+        let flash = load(303);
+        let m = find_spin(&flash).expect("f0000303 action-113 spin motion");
+        assert!(
+            (m.spin_keys[2].0.at(0.2) - 104.72).abs() < 1e-3,
+            "axial spin rate {0}",
+            m.spin_keys[2].0.at(0.2)
+        );
+        assert!(
+            (m.spin_keys[2].0.at(0.0)).abs() < 1e-4,
+            "the spin key starts at zero"
+        );
+        assert!((m.spin_keys[2].1.0 - 1.0).abs() < 1e-4);
+        assert!(
+            m.spin[2].0.at(0.2).abs() < 1e-4,
+            "action 34 spin must stay untouched by action 113"
+        );
+
+        // f0000119 (kick) carries the same 104.72 rad/s axial rate.
+        let kick = load(119);
+        let m = find_spin(&kick).expect("f0000119 action-113 spin motion");
+        assert!((m.spin_keys[2].0.at(0.0) - 104.72).abs() < 1e-3);
     }
 
     #[test]
@@ -4176,6 +4700,7 @@ mod tests {
                     owner,
                     moves: Vec::new(),
                     haze: Vec::new(),
+                    blur: Vec::new(),
                     blade: Some(segment),
                     drawn: 0,
                 };

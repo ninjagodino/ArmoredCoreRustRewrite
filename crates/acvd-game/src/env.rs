@@ -220,12 +220,16 @@ fn tonemap_vec(tm: env::ToneMap) -> Vec4 {
     Vec4::new(1.0 / denom, tm.mul, tm.white, tm.mode as f32)
 }
 
+/// HDR bright-pass threshold Bevy compares against. The 360 writes `col * 0.5` (`c31 = 0.5`)
+/// into its HDR target before bloom extraction, whereas our shaders write raw linear HDR `col`
+/// and halve inside fullscreen `m_ToneMapFilter` (`zoom_blur.wgsl`), so the same
+/// `bloom.threshold` cutoff sits at twice the value here.
+pub(crate) fn bloom_hdr_threshold(b: env::Bloom) -> f32 {
+    (b.threshold * 2.0).max(0.0)
+}
+
 /// Maps type-101 sub-block 2 bloom fields (`0x82c18580`, `0x82c17908`, `0x82c18308`) onto Bevy's
 /// HDR `Bloom` component (`None` when `+0x1a` `bloom_enable` is 0).
-///
-/// The 360 writes `col * 0.5` (`c31 = 0.5`) into its HDR target before bloom extraction, whereas
-/// our shaders write raw linear HDR `col` and halve inside fullscreen `m_ToneMapFilter`
-/// (`zoom_blur.wgsl`), so the threshold is scaled by `2.0` to match the 360 bright-pass cutoff.
 pub(crate) fn bevy_bloom(b: env::Bloom) -> Option<Bloom> {
     if !b.enabled {
         return None;
@@ -237,7 +241,7 @@ pub(crate) fn bevy_bloom(b: env::Bloom) -> Option<Bloom> {
         low_frequency_boost_curvature: 0.75,
         high_pass_frequency: 1.0,
         prefilter: BloomPrefilter {
-            threshold: (b.threshold * 2.0).max(0.0),
+            threshold: bloom_hdr_threshold(b),
             threshold_softness: (b.offset * 0.5).clamp(0.0, 1.0),
         },
         composite_mode: BloomCompositeMode::Additive,

@@ -381,19 +381,23 @@ in order:
     strip emitter `0x83110dd0` / `0x83118b68`; width/colour/UV are evaluated per emitted sample
     and alpha fades over slot 15 (`def+0x1c`, 0.5 s). `Look::Ribbon` now does this
     (`ribbon_batch`, tests `glide_ribbon_reads_f0000134_action_40` and
-    `ribbon_batch_fades_and_sizes_each_sample_by_its_age`). Remaining: confirm the live 360
-    values with `private/xenia/ribbon_seg.txt` (the `boost_glide` recipe did not reach the glide
-    that run: `glide=0`, no `f134`), settle the cross-section orientation (the 360 crosses two
-    tangents; the rewrite uses the camera) and compare to `private/xenia/shots/glide_{1,2,3}s6.png`.
-    The CLI cannot stagger Ctrl after boost (`--hold v,w,ctrl` leaves `glide=0`), so the live
-    capture needs a recipe or a staged input. `--sfx 134` preview is a dead end (spawns 20 m
-    ahead, `total_active_sfx=0`). Done (Session 1): `BoostMode` 0/1/3/4/5 dispatch in `sfx.rs`
-    (300/301/302/299; 131/120 at scale 1.0 with group intensity; 119 @0.7; 137 @0.7; 766 @1.5
-    plus the `0x82891ce8` 303/304/305 QB selector), with `booster_mode_ids_match_360`,
-    `wall_jump_uses_137`, `kick_uses_119`, `qb_flash_selector_matches_360`. Phase 3 (Session 2)
-    still owns: action 107 radial blur (`Sfx_BlurType1.fpo`) HDR/post-process wiring, the exact
-    two-tangent action-40 cross-section, action 113/10 motion/spin rendering, and the live
-    consumer for the f131 group intensity.
+    `ribbon_batch_fades_and_sizes_each_sample_by_its_age`). The 360 cross-section is two crossed
+    tangents, not a camera-facing strip (`side_a = tangent x view`, `side_b = tangent x side_a`;
+    `two_tangent_ribbon_emits_crossed_quads`). `private/shots/boost_p34_glide.png` captures the
+    additive boost plumes and thin action-40 tracers; compare with
+    `private/xenia/shots/glide_{1,2,3}s6.png` (different camera/HUD). The CLI still cannot stagger
+    Ctrl after boost (`--hold v,w,ctrl` leaves `glide=0`), so a staged-input glide capture remains
+    optional. `--sfx 134` preview is a dead end (spawns 20 m ahead, `total_active_sfx=0`). Done
+    (Session 1): `BoostMode` 0/1/3/4/5 dispatch in `sfx.rs` (300/301/302/299; 131/120 at scale 1.0
+    with group intensity; 119 @0.7; 137 @0.7; 766 @1.5 plus the `0x82891ce8` 303/304/305 QB
+    selector), with `booster_mode_ids_match_360`, `wall_jump_uses_137`, `kick_uses_119`,
+    `qb_flash_selector_matches_360`. Phases 3-4 done (2026-12-04): `MaterialKey` keeps HDR float
+    colours (`hdr_color_cache_does_not_collide_at_one`), additive FX gain 4.25 crosses the 1.8
+    bloom threshold only when layers stack (`additive_fx_layers_cross_bloom_threshold`); action 107
+    is the `acvd-game::radial_blur` post-process (`Sfx_BlurType1.fpo`, `s1036` 64x64 DXT5 alpha
+    mask, 8 taps) before bloom, with `radial_blur_action_107_emits_and_decays`; action 113 spins at
+    the authored 104.72 rad/s (`action_113_axial_spin_uses_the_authored_rate`). Action 10 is
+    deferred: `[0] Arg(5,0)` has no structural emitter resolver.
   - High Boost / Boost Charge leftovers (burst phases, charge curve, decay, re-fire, and EN drain done; see
     Done "High Boost and Boost Charge" and "Generator Energy (EN) drain & recharge"): the
     boost-off ground walk-brake gate (`0x8283fc10` -> `0x82845590` -> `0x8283f3d0`, which holds
