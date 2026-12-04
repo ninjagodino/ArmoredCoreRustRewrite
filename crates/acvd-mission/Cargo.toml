@@ -1,0 +1,14 @@
+[package]
+name = "acvd-mission"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+acvd-formats = { path = "../acvd-formats" }
+acvd-sim = { path = "../acvd-sim" }
+acvd-data = { path = "../acvd-data" }
+acvd-proto = { path = "../acvd-proto" }
+acvd-lua = { path = "../acvd-lua" }
+glam.workspace = true
+anyhow.workspace = true

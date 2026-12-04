@@ -1,9 +1,9 @@
 # Fails if a headless crate's normal dependency tree pulls in a GPU/window/audio/image crate.
-# Phase 0 gates acvd-sim; Phase 1 adds the GPU-free dedicated server.
+# Phase 0 gates acvd-sim; the mission slice adds acvd-mission/acvd-lua and the dedicated server.
 #   .\tools\check-headless.ps1
 #   .\tools\check-headless.ps1 -Packages acvd-sim,acvd-server
 param(
-    [string[]]$Packages = @("acvd-sim", "acvd-server"),
+    [string[]]$Packages = @("acvd-sim", "acvd-mission", "acvd-lua", "acvd-net", "acvd-proto", "acvd-server"),
     [string[]]$ExtraForbidden = @(),
     [switch]$Dev
 )

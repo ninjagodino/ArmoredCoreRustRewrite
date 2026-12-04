@@ -1,0 +1,55 @@
+symbol,kind,scope,source,evidence,status
+LoadAIStdScriptFile,global,engine,"Called by every AI chunk; e6010.lc main, ac_0301 top-level","script/enemy/e6010.lc:1; script/ch0101/ac_0301.lc (decompiled) - no C thunk traced yet",host-todo
+LoadLuaFile,global,engine,"Loads a named include chunk","called from operations.lua / AI includes; not in ac_0301 main",host-todo
+RegistInitializeFuncitonName,global,engine,"Registers the per-instance init entry point","script/enemy/e6010.lc:12; script/ch0101/ac_0301.lc:1",host-todo
+CURR_DLLUA_INSTANCE,global,engine,"Opaque instance token passed to LoadAIStdScriptFile","script/enemy/e6010.lc:1",host-todo
+LogAI,global,engine,"Debug log with Shift-JIS text","script/enemy/e6010.lc:6",host-todo
+DefaultSetup,global,engine,"Default AI setup","script/enemy/e6010.lc:7",host-todo
+Targetting_CatchUpWithConeInSide,global,engine,"Hearing/target cone setup","script/enemy/e6010.lc:8",host-todo
+IniOp_Nothing,global,engine,"Initial no-op operation","script/enemy/e6010.lc:9",host-todo
+AddGlobalValue,global,engine,"Adds an AI global (ACT_MODE, SNIPE_FLG, ...)","script/ch0101/ac_0301.lc:34-39",host-todo
+ModifyGlobalValue,global,engine,"Writes an AI global","script/ch0101/ac_0301.lc:90,163-170",host-todo
+GetGlobalValue,global,engine,"Reads an AI global","script/ch0101/ac_0301.lc:47,62,82,84",host-todo
+SetBoostState,global,engine,"Sets boost mode (BOOST_SETTING_ON)","script/ch0101/ac_0301.lc:40",host-todo
+SetFlyMode,global,engine,"Sets flight mode (FLY_MODE_FALL)","script/ch0101/ac_0301.lc:41",host-todo
+SetAltitudeParam,global,engine,"Sets altitude band","script/ch0101/ac_0301.lc:42",host-todo
+SetMoveMode,global,engine,"Sets move mode (MOVE_MODE_DASH)","script/ch0101/ac_0301.lc:43",host-todo
+SetWeaponPurge,global,engine,"Purges a weapon place","script/ch0101/ac_0301.lc:114,118",host-todo
+GetToTargetDistance,global,engine,"Distance to current target","script/ch0101/ac_0301.lc:48,83,108",host-todo
+GetMyEnergyRate,global,engine,"Own EN ratio","script/ch0101/ac_0301.lc:63",host-todo
+GetMyApRate,global,engine,"Own AP ratio","script/ch0101/ac_0301.lc:159",host-todo
+GetBulletRestMySelf,global,engine,"Remaining rounds for a weapon id","script/ch0101/ac_0301.lc:143,157-158",host-todo
+IsOnGround,global,engine,"Ground contact test","script/ch0101/ac_0301.lc:63,73",host-todo
+IsInTargetPartialSphere,global,engine,"Target inside angular window","script/ch0101/ac_0301.lc:86,121",host-todo
+IsSniperMode,global,engine,"Sniper mode state","script/ch0101/ac_0301.lc:87,122",host-todo
+RandomRangeInt,global,engine,"Integer RNG in [lo,hi]","script/ch0101/ac_0301.lc:63,89,124",host-todo
+AIUtil.CallAIMethod,method,engine,"Calls a member-AI method with self","script/ch0101/ac_0301.lc:13; AIUtil is a host table",host-todo
+context:GetAiContext,method,engine,"Returns the AI context object","script/ch0101/ac_0301.lc:5",host-todo
+aicontext:GetSelfID,method,engine,"Own entity id (101001 for AC)","script/ch0101/ac_0301.lc:7",host-todo
+self:SetPathFollowMode_HorizontalApproach,method,DefaultMemberAI,"Movement profile","script/ch0101/ac_0301.lc:25; CLASS_DefaultMemberAI include",host-todo
+self:AddMoveLayer,method,DefaultMemberAI,"Registers the Move layer function","script/ch0101/ac_0301.lc:26",host-todo
+self:AddInitialShootLayer,method,DefaultMemberAI,"Registers AttackR/AttackL/Shoulder layers","script/ch0101/ac_0301.lc:27-29",host-todo
+self:AddLayer_EveryFrame,method,DefaultMemberAI,"Registers Jump/WallJump/ActManager layers","script/ch0101/ac_0301.lc:30-32",host-todo
+self:AddInitialLayer,method,DefaultMemberAI,"Registers the Timer layer with a period","script/ch0101/ac_0301.lc:33",host-todo
+Op_Nothing,lua-shim,operations.lua,"Operation wrapper emitted by OperationFactory","script/include/operations.lua; used at ac_0301.lc:57,65-67",lua-shim
+Op_RoundKeepDist,lua-shim,operations.lua,"Keep-distance movement operation","script/ch0101/ac_0301.lc:50-55",lua-shim
+Op_Jump,lua-shim,operations.lua,"Jump operation","script/ch0101/ac_0301.lc:64",lua-shim
+Op_WallJump,lua-shim,operations.lua,"Wall-jump operation","script/ch0101/ac_0301.lc:74",lua-shim
+Op_SetSniperMode,lua-shim,operations.lua,"Enter sniper mode","script/ch0101/ac_0301.lc:88,123",lua-shim
+Op_ReleaseSniperMode,lua-shim,operations.lua,"Leave sniper mode","script/ch0101/ac_0301.lc:97,113,117,131",lua-shim
+Op_ShootNoHit,lua-shim,operations.lua,"Deliberate miss shot","script/ch0101/ac_0301.lc:91,125",lua-shim
+Op_ShootRifle,lua-shim,operations.lua,"Rifle shot","script/ch0101/ac_0301.lc:93,127",lua-shim
+Op_ShootMachinegun,lua-shim,operations.lua,"Machinegun burst","script/ch0101/ac_0301.lc:100,134",lua-shim
+Op_ShootMssl,lua-shim,operations.lua,"Missile shot","script/ch0101/ac_0301.lc:145",lua-shim
+WEAPON_ID__ARMWEP_R,lua-constant,include,"Weapon slot id used by shoot ops","script/ch0101/ac_0301.lc:88-93",lua-constant
+WEAPON_ID__ARMWEP_L,lua-constant,include,"Weapon slot id used by shoot ops","script/ch0101/ac_0301.lc:123-127",lua-constant
+WEAPON_ID__HANGER_R,lua-constant,include,"Hanger right slot id","script/ch0101/ac_0301.lc:100",lua-constant
+WEAPON_ID__HANGER_L,lua-constant,include,"Hanger left slot id","script/ch0101/ac_0301.lc:134",lua-constant
+WEAPON_ID__SHOULDER,lua-constant,include,"Shoulder slot id","script/ch0101/ac_0301.lc:143,145",lua-constant
+BOOST_SETTING_ON,lua-constant,include,"Boost state constant","script/ch0101/ac_0301.lc:40",lua-constant
+FLY_MODE_FALL,lua-constant,include,"Flight mode constant","script/ch0101/ac_0301.lc:41",lua-constant
+MOVE_MODE_DASH,lua-constant,include,"Move mode constant","script/ch0101/ac_0301.lc:43",lua-constant
+SHOOT_LOCK_TYPE_1ST,lua-constant,include,"Lock type for shoot ops","script/ch0101/ac_0301.lc:91-93",lua-constant
+SHOOT_LOCK_TYPE_NO,lua-constant,include,"No-lock type for missile op","script/ch0101/ac_0301.lc:145",lua-constant
+WEAPON_PLACE_RIGHT_MAIN,lua-constant,include,"Purge place","script/ch0101/ac_0301.lc:114",lua-constant
+WEAPON_PLACE_LEFT_MAIN,lua-constant,include,"Purge place","script/ch0101/ac_0301.lc:118",lua-constant

@@ -1,0 +1,6 @@
+order,action,group,entity_ids,text_id,offset,confidence,evidence
+1,spawn_group,ch0101_ENEMY_ALL,"101003 101004 101005 101006 101007 101008 101009 101010 101011",,,verified,"event_include/ch0101_EntityID.lua ATK01..ATK09 and EventGroup.lua ch0101_ENEMY_ALL=101501; ids also in ch0101.evd constant pool 0x834..0x9a4"
+2,wait_group_dead,ch0101_ENEMY_ALL,,,inferred,"declarative fallback; EVD event ids 0x385..0x387 (records at 0x68+0x1c*i) are the likely wave triggers but the opcode stream is not decoded in Phase 0"
+3,spawn_group,ch0101_ENEMY_AC,"101001 101002",,,verified,"event_include/ch0101_EntityID.lua ch0101_ENEMY_AC=101001, ch0101_ENEMY_AC2=101002; EventGroup.lua ch0101_ENEMY_AC=101502; ids in the same EVD constant pool"
+4,objective,,"",ch0101 mission FMG,,inferred,"lang/en/text/mission/ch0101.fmg exists (dvdbnd_names.csv line 10120); text ids not yet mapped"
+5,complete,,"",,,unverified,"mission result message not decoded"

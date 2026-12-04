@@ -99,6 +99,7 @@ dependencies = [
  "anyhow",
  "encoding_rs",
  "miniz_oxide 0.8.9",
+ "roxmltree",
  "serde",
 ]
 
@@ -129,6 +130,28 @@ dependencies = [
  "anyhow",
  "csv",
  "regex",
+]
+
+[[package]]
+name = "acvd-lua"
+version = "0.1.0"
+dependencies = [
+ "acvd-formats",
+ "anyhow",
+ "bytes",
+]
+
+[[package]]
+name = "acvd-mission"
+version = "0.1.0"
+dependencies = [
+ "acvd-data",
+ "acvd-formats",
+ "acvd-lua",
+ "acvd-proto",
+ "acvd-sim",
+ "anyhow",
+ "glam",
 ]
 
 [[package]]

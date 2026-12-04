@@ -824,8 +824,18 @@ in order:
   the offline CAUTION dialog's OK (main-menu NEW GAME / LOAD GAME lives in `title.drb`, not the
   press-start `gameboot.drb`), and the front-end BGM event (the `0x82800128` `env_bgm` hit in
   `private/xenia/TASK.jsonl` was not resolved to an id; the rewrite plays menu theme `grg`).
-- **Mission events** (EVD), **AI** (decompiled Lua in `private/lua360` from the ISO, with the
-  `LogAI` state names; no sheet yet).
+- **Mission bossfight vertical slice** (plan
+  `.kilo/plans/1796349274915-mission-bossfight-vertical-slice.md`): **Phase 0 done** —
+  `acvd-formats::mission` parses every VD `mission/chXXXX.xml` (151 missions / 164 variants
+  emitted to `sheets/missions.csv`), `acvd-formats::evd` decodes the 0x68 header, 0x1c event
+  records, 0x10 label records and trailing constant pool (`ch0101.evd` 10 events with entity
+  ids 101001..101011; `common.evd` 3 events), `acvd-lua` undumps the ACV Lua 5.0
+  little-endian variant and executes `script/enemy/e6010.lc` + `script/ch0101/ac_0301.lc`
+  InitialSetup with a recording host, and `acvd-mission` is the headless skeleton. The EVD
+  opcode stream is deferred to the plan's declarative fallback (`sheets/mission_steps.csv`);
+  the API audit is `sheets/lua_api.csv`, the layout `sheets/evd_ops.csv`. Remaining: Phase 1a
+  (`CombatantId`/NPC extraction), 1b (Lua host/file loader), 2 (presentation/audio), 3 (EVD
+  executor + `MissionRuntime`), 4 (wire protocol).
 
 
 - **Map ambient combat noise** done: placement-MSB `POINT_PARAM_ST` kind-1000 points now

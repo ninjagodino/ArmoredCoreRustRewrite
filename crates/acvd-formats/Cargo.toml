@@ -8,4 +8,5 @@ publish.workspace = true
 anyhow.workspace = true
 encoding_rs.workspace = true
 miniz_oxide.workspace = true
+roxmltree.workspace = true
 serde.workspace = true
