@@ -57,6 +57,11 @@ const GLIDE_SFX_SCALE: f32 = 0.6;
 /// or 303 (`private/xenia/glide_ids.jsonl`).
 const GLIDE_MAIN: i32 = 131;
 const GLIDE_FOOT: i32 = 120;
+/// One-shot booster modes from the 360 dispatcher `0x828932a0` (r7 mode):
+/// 3 kick = 119 (`0x82893ec0` writes +0x776), 4 wall jump = 137 (+0x778), 5 high boost = 766.
+const KICK: i32 = 119;
+const WALL_JUMP: i32 = 137;
+const HIGH_BOOST: i32 = 766;
 /// Air-glide ribbon trails: `f0000134` (action 40) fires on the air-entry dummies from TAE
 /// anims 63..70 frame 15-18 (`tae/ac/motion_ow_disarm/own*.tae`), then follows the glide until
 /// it ends. Design 5010 has three of the six sockets (core 213/218, arm 223), matching the three
@@ -162,6 +167,9 @@ impl BladeSegment {
 #[derive(Component)]
 pub struct Sfx {
     pub id: i32,
+    /// Group intensity passed by the 360 slot player (`0x828923f8` f1). It is not a geometry
+    /// scale: glide 131/120 keep scale 1.0 and modulate colour/emission strength only.
+    pub intensity: f32,
     stopping: bool,
     run: Option<Run>,
 }
@@ -170,6 +178,16 @@ impl Sfx {
     pub fn new(id: i32) -> Self {
         Self {
             id,
+            intensity: 1.0,
+            stopping: false,
+            run: None,
+        }
+    }
+
+    pub fn with_intensity(id: i32, intensity: f32) -> Self {
+        Self {
+            id,
+            intensity,
             stopping: false,
             run: None,
         }
@@ -500,14 +518,8 @@ impl Library {
                 .diffuse
                 .as_deref()
                 .and_then(|name| self.texture_named(name, images));
-            let z_min = positions
-                .iter()
-                .map(|p| p.z)
-                .fold(f32::MAX, f32::min);
-            let z_max = positions
-                .iter()
-                .map(|p| p.z)
-                .fold(f32::MIN, f32::max);
+            let z_min = positions.iter().map(|p| p.z).fold(f32::MAX, f32::min);
+            let z_max = positions.iter().map(|p| p.z).fold(f32::MIN, f32::max);
             parts.push(Part {
                 mesh: meshes.add(m.mesh),
                 texture,
@@ -1610,6 +1622,9 @@ struct Cx<'a, 'w, 's> {
     meshes: &'a mut Assets<Mesh>,
     materials: &'a mut Assets<StandardMaterial>,
     images: &'a mut Assets<Image>,
+    /// Effect group intensity (`0x828923f8` f1); 1.0 for effects started outside the booster
+    /// dispatcher. Applied to colour emission, never to geometry.
+    intensity: f32,
     camera: Vec3,
     camera_rot: Quat,
     owner: Entity,
@@ -1964,7 +1979,7 @@ impl NodeRt {
                     let tex = cx.lib.texture(*texture, cx.images);
                     let static_mat = color.keys.len() <= 1 && frames.total <= 1;
                     let material = if static_mat {
-                        cx.shared_material(tex, *blend, color.at(0.0))
+                        cx.shared_material(tex, *blend, color.at(0.0) * cx.intensity)
                     } else {
                         cx.material(tex, *blend)
                     };
@@ -1992,7 +2007,7 @@ impl NodeRt {
                 };
                 if !v.shared_material {
                     if let Some(mut m) = cx.materials.get_mut(&v.material) {
-                        m.base_color = srgba(color.at(t));
+                        m.base_color = srgba(color.at(t) * cx.intensity);
                         let (o, s) = frames.rect(t, 0.0);
                         m.uv_transform = Affine2::from_scale_angle_translation(s, 0.0, o);
                     }
@@ -2014,7 +2029,7 @@ impl NodeRt {
                     let tex = parts.first().and_then(|p| p.texture.clone());
                     let static_mat = color.keys.len() <= 1 && frames.total <= 1;
                     let material = if static_mat {
-                        cx.shared_material(tex, *blend, color.at(0.0))
+                        cx.shared_material(tex, *blend, color.at(0.0) * cx.intensity)
                     } else {
                         cx.material(tex, *blend)
                     };
@@ -2056,7 +2071,7 @@ impl NodeRt {
                         .is_some_and(|parts| parts.iter().all(|p| uvs_in_cell(&p.uvs, s)));
                     let material = v.material.clone();
                     if let Some(mut m) = cx.materials.get_mut(&material) {
-                        m.base_color = srgba(color.at(t));
+                        m.base_color = srgba(color.at(t) * cx.intensity);
                         m.uv_transform = if slide {
                             Affine2::from_translation(o)
                         } else {
@@ -2079,11 +2094,8 @@ impl NodeRt {
                             .and_then(|p| p.get(i))
                             .map_or((0.0, 1.0), |p| (p.z_min, p.z_span()));
                         let scale_z = blade.length() / z_span;
-                        let beam_scale = Vec3::new(
-                            s.x * k,
-                            s.y * k,
-                            (s.z * k * scale_z).max(0.001),
-                        );
+                        let beam_scale =
+                            Vec3::new(s.x * k, s.y * k, (s.z * k * scale_z).max(0.001));
                         let translation = blade.hilt - beam_rot * Vec3::Z * (z_min * beam_scale.z);
                         let tf = Transform {
                             translation,
@@ -2104,7 +2116,7 @@ impl NodeRt {
                 let c = color.at(t);
                 let light = PointLight {
                     color: Color::srgb(c.x, c.y, c.z),
-                    intensity: LIGHT_LUMENS * c.w.max(0.0),
+                    intensity: LIGHT_LUMENS * c.w.max(0.0) * cx.intensity,
                     range: (radius.at(t) * k).max(0.01),
                     shadow_maps_enabled: false,
                     ..default()
@@ -2142,7 +2154,7 @@ impl NodeRt {
                     strength: curve7.at(t),
                     power: curve6.at(t),
                     normal_scale: Vec2::new(curve9.at(t), curve10.at(t)),
-                    color: color.at(t),
+                    color: color.at(t) * cx.intensity,
                 };
                 if h.width <= 0.0 || h.height <= 0.0 {
                     return;
@@ -2399,7 +2411,7 @@ impl NodeRt {
             ) * p.size
                 * l.scale
                 * k;
-            let color = (l.color.at(p.age) * p.tint).to_array();
+            let color = (l.color.at(p.age) * p.tint * cx.intensity).to_array();
             let rect = l.frames.rect(p.age, p.frame);
             let (center, vel) = if p.world {
                 (p.pos, p.vel)
@@ -2607,6 +2619,7 @@ fn simulate(
                 .collect();
             sfx.run = Some(Run { nodes, rng });
         }
+        let intensity = sfx.intensity;
         let run = sfx.run.as_mut().unwrap();
         let mut cx = Cx {
             commands: &mut commands,
@@ -2614,6 +2627,7 @@ fn simulate(
             meshes: &mut meshes,
             materials: &mut materials,
             images: &mut images,
+            intensity,
             camera,
             camera_rot,
             owner: entity,
@@ -2664,10 +2678,51 @@ fn sweep(
     }
 }
 
-/// One effect the dispatcher wants on a dummy: id and uniform scale.
+/// Booster FX modes from the 360 dispatcher `0x828932a0` (`r7`):
+/// 0 normal, 1 glide, 3 kick, 4 wall jump, 5 high boost. These are the numeric IDs the 360
+/// switches on; the enum is explicit so the function and its tests cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoostMode {
+    Normal = 0,
+    Glide = 1,
+    Kick = 3,
+    WallJump = 4,
+    HighBoost = 5,
+}
+
+impl BoostMode {
+    /// The primary effect id selected by `0x828932a0` for the mode. Normal uses the
+    /// `ac_main_booster` map row field; the one-shot modes use the ids written by `0x82893ec0`.
+    pub(crate) fn effect_id(self, row: &MapSfxparamSt) -> i32 {
+        match self {
+            Self::Normal => i32::from(row.ac_main_booster),
+            Self::Glide => GLIDE_MAIN,
+            Self::Kick => KICK,
+            Self::WallJump => WALL_JUMP,
+            Self::HighBoost => HIGH_BOOST,
+        }
+    }
+
+    /// Transform scale applied by the rewrite for modes whose 360 value is a direct instance
+    /// scale (kick/wall-jump/high-boost). Glide stays at 1.0: `0x828923f8` receives the stick
+    /// value as group *intensity*, not as a geometry scale.
+    pub(crate) fn transform_scale(self, ctrl: &acvd_data::generated::ctrl::AcCtrlParam) -> f32 {
+        match self {
+            Self::Kick => ctrl.kick_sfx_scale,
+            Self::WallJump => ctrl.wall_jump_sfx_scale,
+            Self::HighBoost => QB_LARGE_SCALE,
+            Self::Normal | Self::Glide => 1.0,
+        }
+    }
+}
+
+/// One effect the dispatcher wants on a dummy: id, uniform transform scale, and the group
+/// intensity (`0x828923f8` f1). Glide 131/120 use intensity and keep scale 1.0, because the
+/// 360 applies f1 through the slot vtable, not by shrinking the cone geometry.
 struct Play {
     id: i32,
     scale: f32,
+    intensity: f32,
 }
 
 /// `0x82825918`: eight 45° sectors of the move stick. 0 is no stick. Values 6, 7 and 8 are the
@@ -2685,19 +2740,22 @@ fn rear_stick(stick: Vec2) -> bool {
 
 /// Effects for one dummy colour. `0x828932a0` / `0x82892f08`, fed by the lists built in
 /// `0x82893ec0`:
-/// - ground boost (slot `+0x10`) and air boost (slot `+0x2c`): main 300 on nozzles 31-34 and
-///   light 299 on 41, scale 1; back 302 on leg points 21-24, scale 1. Air boost passes f2 = 1,
-///   so the main flame stays on with the stick neutral.
-/// - glide (slots `+0x34` and `+0x38`, mode 1): glide main 131 on 31-34 at the clamped stick
-///   length, and glide foot 120 in place of foot 301. A rear stick also keeps main 300.
+/// - mode 0 normal: main 300 on nozzles 31-34 and light 299 on 41, foot 301 on 21-24,
+///   back 302 on 25-28, all at scale 1.
+/// - mode 1 glide (slots `+0x34` and `+0x38`): glide main 131 on 31-34 and glide foot 120 on
+///   21-24, both at scale 1 with the clamped stick as group intensity. A rear stick also keeps
+///   main 300.
+/// - mode 3 kick: 119 at `kick_sfx_scale`; mode 4 wall jump: 137 at `wall_jump_sfx_scale`;
+///   mode 5 high boost: 766 at 1.5.
 /// - strafe: back 302 on dummies 11/12 (stick x > 0.1) or 13/14 (stick x < -0.1), scale |x|,
 ///   with the light on 42 or 43.
 fn booster_plays(
     id: u8,
     stick: Vec2,
-    glide: bool,
+    mode: BoostMode,
     active: bool,
-    glide_scale: f32,
+    intensity: f32,
+    scale: f32,
     row: &acvd_data::generated::sfx::MapSfxparamSt,
 ) -> Vec<Play> {
     if !active {
@@ -2708,50 +2766,64 @@ fn booster_plays(
     let foot = i32::from(row.ac_foot_booster);
     let light = i32::from(row.ac_booster_light);
     let mut out = Vec::new();
-    let push = |out: &mut Vec<Play>, id: i32, scale: f32| {
+    let push = |out: &mut Vec<Play>, id: i32, scale: f32, intensity: f32| {
         if id > 0 {
-            out.push(Play { id, scale });
+            out.push(Play {
+                id,
+                scale,
+                intensity,
+            });
         }
     };
     if MAIN_NOZZLES.contains(&id) {
-        if glide {
-            if rear_stick(stick) {
-                push(&mut out, main, 1.0);
+        match mode {
+            BoostMode::Glide => {
+                if rear_stick(stick) {
+                    push(&mut out, main, 1.0, 1.0);
+                }
+                // 0x828923f8 / 0x82892f08 pass the stick value as group intensity. Keep the
+                // f0000131 cone geometry at 1.0; only the intensity follows the stick.
+                push(&mut out, GLIDE_MAIN, 1.0, intensity);
             }
-            push(&mut out, GLIDE_MAIN, glide_scale);
-        } else {
-            push(&mut out, main, 1.0);
+            BoostMode::Kick => push(&mut out, mode.effect_id(row), scale, 1.0),
+            BoostMode::WallJump => push(&mut out, mode.effect_id(row), scale, 1.0),
+            BoostMode::HighBoost => push(&mut out, mode.effect_id(row), scale, 1.0),
+            BoostMode::Normal => push(&mut out, main, 1.0, 1.0),
         }
     }
     if id == 41 {
-        push(&mut out, light, 1.0);
+        push(&mut out, light, 1.0, 1.0);
     }
     // Slot records built by `0x82893ec0` (read at runtime in `private/xenia/P4D_GLIDE.jsonl`):
     // 21..24 -> foot 301, replaced by 120 while gliding; 31..34 -> main 300, replaced by 131;
     // 25..28 -> back 302 (front l2/r2 boosters); 41 -> light 299 in each group. The glide run
     // starts four 131s and two 120s, and the 5001 legs carry exactly the dummies 21/22 that
     // take 120. Design 5010 also carries the front dummies 25/26 for the 302 group.
-    if FRONT_NOZZLES.contains(&id) {
-        push(&mut out, back, 1.0);
+    if (mode == BoostMode::Normal || mode == BoostMode::Glide) && FRONT_NOZZLES.contains(&id) {
+        push(&mut out, back, 1.0, 1.0);
     }
-    if LEG_NOZZLES.contains(&id) {
-        if glide {
-            push(&mut out, GLIDE_FOOT, 1.0);
-        } else {
-            push(&mut out, foot, 1.0);
+    if mode == BoostMode::Normal || mode == BoostMode::Glide {
+        if LEG_NOZZLES.contains(&id) {
+            if mode == BoostMode::Glide {
+                push(&mut out, GLIDE_FOOT, 1.0, intensity);
+            } else {
+                push(&mut out, foot, 1.0, 1.0);
+            }
         }
     }
-    if stick.x > SIDE_STICK && matches!(id, 11 | 12) {
-        push(&mut out, foot, stick.x);
-    }
-    if stick.x > SIDE_STICK && id == 42 {
-        push(&mut out, light, stick.x);
-    }
-    if stick.x < -SIDE_STICK && matches!(id, 13 | 14) {
-        push(&mut out, foot, -stick.x);
-    }
-    if stick.x < -SIDE_STICK && id == 43 {
-        push(&mut out, light, -stick.x);
+    if mode == BoostMode::Normal || mode == BoostMode::Glide {
+        if stick.x > SIDE_STICK && matches!(id, 11 | 12) {
+            push(&mut out, foot, stick.x, stick.x);
+        }
+        if stick.x > SIDE_STICK && id == 42 {
+            push(&mut out, light, stick.x, stick.x);
+        }
+        if stick.x < -SIDE_STICK && matches!(id, 13 | 14) {
+            push(&mut out, foot, -stick.x, -stick.x);
+        }
+        if stick.x < -SIDE_STICK && id == 43 {
+            push(&mut out, light, -stick.x, -stick.x);
+        }
     }
     out
 }
@@ -2969,26 +3041,43 @@ pub fn boosters(
     let wj_accel = pilot.in_wall_jump_accel();
     let kicking = pilot.in_kick();
     let blade_dash = pilot.in_blade_dash();
-    let glide_scale = if wj_accel {
-        pilot.ctrl.wall_jump_sfx_scale
+    // 0x828932a0 r7 mode: 4 wall jump, 3 kick, 5 high boost, 1 glide, 0 normal. High Boost
+    // wins over the glide during a glide quick boost (the movement substate is HighBoostState
+    // while the glide top-level action stays alive), so the 766 burst plays through the burst.
+    let mode = if wj_accel {
+        BoostMode::WallJump
     } else if kicking {
-        pilot.ctrl.kick_sfx_scale
-    } else if blade_dash {
-        GLIDE_SFX_SCALE
+        BoostMode::Kick
+    } else if pilot.in_quick_boost()
+        && !matches!(pilot.qb, Some(crate::control::QbPhase::Charge { .. }))
+    {
+        BoostMode::HighBoost
+    } else if glide || blade_dash {
+        BoostMode::Glide
     } else {
-        stick.length().clamp(0.0, GLIDE_SFX_SCALE)
+        BoostMode::Normal
     };
+    // 0x82892f08 passes f1 as the group intensity. Glide takes the clamped stick length;
+    // kick/wall-jump/high-boost keep the scale values from the sheets. Blade dash reuses the
+    // glide effect at full stick intensity.
+    let intensity = if mode == BoostMode::Glide {
+        if blade_dash {
+            GLIDE_SFX_SCALE
+        } else {
+            stick.length().clamp(0.0, GLIDE_SFX_SCALE)
+        }
+    } else {
+        1.0
+    };
+    let scale = mode.transform_scale(&pilot.ctrl);
     let moving = stick.length() > SIDE_STICK || pilot.velocity.with_y(0.0).length() > BOOST_MOVING;
-    // Ground boost only while the boost-move slot runs. Air boost passes f2 = 1, so the main
-    // flame stays lit with the stick neutral. Glide passes the clamped stick as both;
-    // AcMove_wallJump (`0x82824560`) lights mode 4 at `wall_jump_sfx_scale` (0.7);
-    // AcMove_boostChargeKick (`0x82823740`) lights mode 3 at `kick_sfx_scale` (0.7).
-    let active = wj_accel
-        || kicking
-        || blade_dash
-        || pilot.boost && (glide && glide_scale > 0.0 || !glide && (pilot.airborne || moving));
+    let active = match mode {
+        BoostMode::WallJump | BoostMode::Kick | BoostMode::HighBoost => true,
+        BoostMode::Glide => (glide && intensity > 0.0) || blade_dash,
+        BoostMode::Normal => pilot.boost && (pilot.airborne || moving),
+    };
     for (e, mut p) in &mut points {
-        let want = booster_plays(p.id, stick, glide, active, glide_scale, row);
+        let want = booster_plays(p.id, stick, mode, active, intensity, scale, row);
         p.playing.retain(|(_, fx, _)| effects.contains(*fx));
         for (id, fx, applied) in p.playing.clone() {
             if !want.iter().any(|w| w.id == id) {
@@ -3000,6 +3089,9 @@ pub fn boosters(
                     if let Ok(mut t) = xforms.get_mut(fx) {
                         t.scale = Vec3::splat(w.scale.max(0.001));
                     }
+                }
+                if let Ok(mut s) = effects.get_mut(fx) {
+                    s.intensity = w.intensity;
                 }
             }
         }
@@ -3015,7 +3107,7 @@ pub fn boosters(
             }
             let fx = commands
                 .spawn((
-                    Sfx::new(w.id),
+                    Sfx::with_intensity(w.id, w.intensity),
                     Transform::from_scale(Vec3::splat(w.scale.max(0.001))),
                     Visibility::default(),
                     ChildOf(e),
@@ -3411,9 +3503,9 @@ mod tests {
 
     use super::{
         booster_plays, cached_material, ground_sfx_id, qb_sfx_id, qb_tae_ffx, rear_stick,
-        ribbon_batch, Blend, ColorCurve, Curve, GLIDE_FOOT, GLIDE_MAIN, GLIDE_SFX_SCALE,
-        GROUND_ROW_KICK, GROUND_ROW_LAND, GROUND_ROW_SLIDE, GROUND_ROW_WALK, QB_LARGE_SCALE,
-        QB_SHORTAGE_SCALE,
+        ribbon_batch, Blend, BoostMode, ColorCurve, Curve, GLIDE_FOOT, GLIDE_MAIN, GLIDE_SFX_SCALE,
+        GROUND_ROW_KICK, GROUND_ROW_LAND, GROUND_ROW_SLIDE, GROUND_ROW_WALK, HIGH_BOOST, KICK,
+        QB_LARGE_SCALE, QB_SHORTAGE_SCALE, WALL_JUMP,
     };
     use crate::collision::GroundSurface;
 
@@ -3433,13 +3525,14 @@ mod tests {
         let row = &find(PARAM_MAPSFXPARAM_BIN, 0)
             .expect("mapsfxparam row 0")
             .data;
-        let ids = |point, glide| {
+        let ids = |point, mode, scale| {
             booster_plays(
                 point,
                 Vec2::new(0.0, 1.0),
-                glide,
+                mode,
                 true,
                 GLIDE_SFX_SCALE,
+                scale,
                 row,
             )
             .into_iter()
@@ -3449,21 +3542,106 @@ mod tests {
         // Slot records built by 0x82893ec0, read in private/xenia/P4D_GLIDE.jsonl:
         // 31..34 -> main 300 / glide 131, 21..24 -> foot 301 / glide 120, 25..28 -> back 302,
         // 41 -> light 299.
-        assert_eq!(ids(31, false), vec![i32::from(row.ac_main_booster)]);
-        assert_eq!(ids(31, true), vec![GLIDE_MAIN]);
-        assert_eq!(ids(21, false), vec![i32::from(row.ac_foot_booster)]);
-        assert_eq!(ids(21, true), vec![GLIDE_FOOT]);
-        assert_eq!(ids(25, false), vec![i32::from(row.ac_back_booster)]);
-        assert_eq!(ids(25, true), vec![i32::from(row.ac_back_booster)]);
-        assert_eq!(ids(41, true), vec![i32::from(row.ac_booster_light)]);
+        assert_eq!(
+            ids(31, BoostMode::Normal, 1.0),
+            vec![i32::from(row.ac_main_booster)]
+        );
+        assert_eq!(ids(31, BoostMode::Glide, 1.0), vec![GLIDE_MAIN]);
+        assert_eq!(
+            ids(21, BoostMode::Normal, 1.0),
+            vec![i32::from(row.ac_foot_booster)]
+        );
+        assert_eq!(ids(21, BoostMode::Glide, 1.0), vec![GLIDE_FOOT]);
+        assert_eq!(
+            ids(25, BoostMode::Normal, 1.0),
+            vec![i32::from(row.ac_back_booster)]
+        );
+        assert_eq!(
+            ids(25, BoostMode::Glide, 1.0),
+            vec![i32::from(row.ac_back_booster)]
+        );
+        assert_eq!(
+            ids(41, BoostMode::Glide, 1.0),
+            vec![i32::from(row.ac_booster_light)]
+        );
         assert!(
-            !ids(31, true).contains(&GLIDE_FOOT),
+            !ids(31, BoostMode::Glide, 1.0).contains(&GLIDE_FOOT),
             "120 is not a main-nozzle effect"
         );
         assert!(
-            !ids(21, false).contains(&i32::from(row.ac_back_booster)),
+            !ids(21, BoostMode::Normal, 1.0).contains(&i32::from(row.ac_back_booster)),
             "21..24 take foot 301, not back 302"
         );
+    }
+
+    #[test]
+    fn booster_mode_ids_match_360() {
+        // 0x828932a0 mode values and the ids it selects: 0 normal, 1 glide, 3 kick,
+        // 4 wall jump, 5 high boost. 0x82893ec0 writes +0x774/0x776/0x778 = 131/119/137 and
+        // takes the normal ids from the MAP_SFXPARAM_ST row.
+        let row = &find(PARAM_MAPSFXPARAM_BIN, 0)
+            .expect("mapsfxparam row 0")
+            .data;
+        assert_eq!(BoostMode::Normal as i32, 0);
+        assert_eq!(BoostMode::Glide as i32, 1);
+        assert_eq!(BoostMode::Kick as i32, 3);
+        assert_eq!(BoostMode::WallJump as i32, 4);
+        assert_eq!(BoostMode::HighBoost as i32, 5);
+        assert_eq!(
+            BoostMode::Normal.effect_id(row),
+            i32::from(row.ac_main_booster)
+        );
+        assert_eq!(BoostMode::Glide.effect_id(row), GLIDE_MAIN);
+        assert_eq!(BoostMode::Kick.effect_id(row), KICK);
+        assert_eq!(BoostMode::WallJump.effect_id(row), WALL_JUMP);
+        assert_eq!(BoostMode::HighBoost.effect_id(row), HIGH_BOOST);
+
+        let glide_main = booster_plays(31, Vec2::Y, BoostMode::Glide, true, 0.3, 1.0, row);
+        assert_eq!(glide_main[0].id, GLIDE_MAIN);
+        assert!(
+            (glide_main[0].scale - 1.0).abs() < 1e-6,
+            "f131 cone geometry must not shrink with low stick"
+        );
+        assert!((glide_main[0].intensity - 0.3).abs() < 1e-6);
+        let glide_foot = booster_plays(21, Vec2::Y, BoostMode::Glide, true, 0.3, 1.0, row);
+        assert_eq!(glide_foot[0].id, GLIDE_FOOT);
+        assert!((glide_foot[0].scale - 1.0).abs() < 1e-6);
+        assert!((glide_foot[0].intensity - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wall_jump_uses_137() {
+        // 0x828932a0 mode 4 -> 0x82893ec0 +0x778 = 0x89 = 137; AcMove_wallJump 0x82824560.
+        let row = &find(PARAM_MAPSFXPARAM_BIN, 0)
+            .expect("mapsfxparam row 0")
+            .data;
+        let plays = booster_plays(31, Vec2::Y, BoostMode::WallJump, true, 1.0, 0.7, row);
+        assert_eq!(plays[0].id, 137);
+        assert!((plays[0].scale - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn kick_uses_119() {
+        // 0x828932a0 mode 3 -> 0x82893ec0 +0x776 = 0x77 = 119; AcMove_boostChargeKick
+        // 0x82823740.
+        let row = &find(PARAM_MAPSFXPARAM_BIN, 0)
+            .expect("mapsfxparam row 0")
+            .data;
+        let plays = booster_plays(31, Vec2::Y, BoostMode::Kick, true, 1.0, 0.7, row);
+        assert_eq!(plays[0].id, 119);
+        assert!((plays[0].scale - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn qb_flash_selector_matches_360() {
+        // 0x82891ce8 compares f1 with 1.0 (0x82000FC4) and selects
+        // +0x10 ac_qb_large (305), +0xE ac_qb_shortage (304), +0xC ac_qb_normal (303).
+        let row = &find(PARAM_MAPSFXPARAM_BIN, 0)
+            .expect("mapsfxparam row 0")
+            .data;
+        assert_eq!((qb_sfx_id(1.0, row), 1.0), (303, 1.0));
+        assert_eq!((qb_sfx_id(0.75, row), 0.75), (304, 0.75));
+        assert_eq!((qb_sfx_id(1.5, row), 1.5), (305, 1.5));
     }
 
     #[test]
@@ -3712,6 +3890,7 @@ mod tests {
                     meshes: &mut meshes,
                     materials: &mut materials,
                     images: &mut images,
+                    intensity: 1.0,
                     camera: bevy::prelude::Vec3::ZERO,
                     camera_rot: bevy::prelude::Quat::IDENTITY,
                     owner,
@@ -3991,6 +4170,7 @@ mod tests {
                     meshes: &mut meshes,
                     materials: &mut materials,
                     images: &mut images,
+                    intensity: 1.0,
                     camera: bevy::prelude::Vec3::ZERO,
                     camera_rot: bevy::prelude::Quat::IDENTITY,
                     owner,
@@ -4034,7 +4214,10 @@ mod tests {
             })
         }
         for id in [4211, 4216] {
-            assert!(find_ribbon(&load(id)), "f{id:07} must parse the action-40 ribbon");
+            assert!(
+                find_ribbon(&load(id)),
+                "f{id:07} must parse the action-40 ribbon"
+            );
         }
     }
 

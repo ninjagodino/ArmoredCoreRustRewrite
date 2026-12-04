@@ -149,7 +149,13 @@ fn segment_closest(a: Vec3, b: Vec3, p: Vec3) -> (f32, f32) {
 }
 
 impl BladeSweep {
-    pub fn new(hilt: Vec3, tip: Vec3, blade_radius: f32, hit_radius: f32, near_hit_only: bool) -> Self {
+    pub fn new(
+        hilt: Vec3,
+        tip: Vec3,
+        blade_radius: f32,
+        hit_radius: f32,
+        near_hit_only: bool,
+    ) -> Self {
         Self {
             hilt,
             tip,
@@ -487,8 +493,8 @@ impl AcMotion {
         // `0x828ad328` -> `AcMove_bladeDash` `0x828248f8`: the dash duration is
         // `entry_kmh * 0.1 * 0.01 + NewAcBehavior.blade_dash_max_frames / 60` seconds.
         // `blade_dash_max_frames` is authored 0.0, so only the entry-speed term remains.
-        let max_dash_secs = entry_kmh * 0.1 * 0.01
-            + NEW_AC_BEHAVIOR.blade_dash_max_frames.max(0.0) / 60.0;
+        let max_dash_secs =
+            entry_kmh * 0.1 * 0.01 + NEW_AC_BEHAVIOR.blade_dash_max_frames.max(0.0) / 60.0;
         let max_dash_ticks = max_dash_secs * TICK_RATE;
         let target_pos = launch
             .target
@@ -945,6 +951,13 @@ fn glide_thrust(v: Vec2, accel: Vec2, max: f32) -> Vec2 {
 /// frame-invariant, so world directions work; at a standstill the 360 heading is local forward
 /// (`atan2(0, 0) = 0`), i.e. the body forward here.
 fn glide_heading_ok(wish: Vec2, horizontal: Vec2, forward: Vec3, cone: f32) -> bool {
+    // 0x8281ea30 (state 4) / 0x8281e898 (state 5) compare a dot product with
+    // `-sin(block +0x20)`. A neutral stick produces a zero dot, so it always passes and the
+    // Glide Boost keeps running with no stick input; the body-forward heading is only used
+    // for steering/thrust, never to end the glide. This is the glide-QB gate too.
+    if wish.length_squared() <= 1e-12 {
+        return true;
+    }
     let v = if horizontal.length_squared() > 0.0 {
         horizontal.normalize_or_zero()
     } else {
@@ -1639,8 +1652,11 @@ fn step_move_integrate(
     if p.qb.is_none() || !p.glide {
         p.glide_qb = false;
     }
+    // 0x8281ea30 / 0x8281e898: a neutral stick is a zero heading dot, which is inside the
+    // cone, so releasing the stick must not end the glide; the AC keeps its body-forward
+    // heading and momentum. The old `moving` term here exited Glide Boost (and glide-QB) on
+    // stick release.
     p.glide &= p.boost
-        && moving
         && (p.qb.is_none() || p.glide_qb)
         && p.wj.is_none()
         && p.kick.is_none()
@@ -1851,15 +1867,27 @@ fn step_move_integrate(
     p.jump_queued = false;
 
     // Glide Boost opens with the fixed start ascent of `glide_lift_height` (object+0x8c = 5.0 m,
-    // clamped by 0x8281dd28 to `block+0x0 + block+0x2c` = activation height + 5.0 m) at
-    // `glide_rise_tick`. It spans the ground and air phases: `GlideState` switches to the air
-    // move (state 5) at 0.5 s while the ascent is still running, and `0x8281dd28` only stops it
-    // at the activation-height ceiling. Xenia probe private/xenia/glide_cap.jsonl: 23.230 ->
-    // 28.230 m, state 4 for the first 0.5 s then state 5 for the rest.
+    // clamped by 0x8281dd28 to `block+0x0 + block+0x2c` = activation height + 5.0 m). The rate
+    // is phase-specific: state 4 rises at ~0.074 m/tick and state 5 at 0.1007 m/tick
+    // (private/xenia/glide_cap.jsonl: 23.230 -> ~25.7 m in the 0.5 s ground phase, then
+    // 25.972 -> 28.230 m in the air phase). 0x8281dd28 predicts the next height with
+    // `block+0x30` (0.047..0.055 s) and, when it would pass the ceiling, uses
+    // (remaining / block+0x30) / 60 clamped to +/- glide max so the last metres taper.
     if p.glide && p.glide_lifting {
         let ceiling = p.glide_activation_y + c.glide_lift_height;
         let left = (ceiling - position.y).max(0.0);
-        let step = c.glide_rise_tick.min(left);
+        let rate = match p.glide_phase {
+            GlidePhase::Ground => c.glide_rise_ground_tick,
+            GlidePhase::Air => c.glide_rise_tick,
+        };
+        let tau = c.glide_rise_tau.max(1.0 / TICK_RATE);
+        let predicted = position.y + rate * TICK_RATE * tau;
+        let step = if predicted > ceiling {
+            (left / tau / TICK_RATE).clamp(-c.glide_max_tick, c.glide_max_tick)
+        } else {
+            rate
+        }
+        .min(left);
         p.glide_lift_left = (left - step).max(0.0);
         p.velocity.y = step;
         if left <= 1e-4 {
@@ -2456,7 +2484,8 @@ mod tests {
             .map(|r| AcCtrlParam::calculate(&r.data))
             .expect("design 5001");
         assert!((ctrl.glide_lift_height - 5.0).abs() < 1e-6);
-        assert!((ctrl.glide_rise_tick - 0.1).abs() < 1e-6);
+        assert!((ctrl.glide_rise_tick - 0.1007).abs() < 1e-6);
+        assert!((ctrl.glide_rise_ground_tick - 0.074).abs() < 1e-6);
 
         let ground = Collision::with_hits(
             vec![crate::collision::Plane {
@@ -2480,7 +2509,8 @@ mod tests {
         assert_eq!(p.glide_phase, GlidePhase::Ground);
         assert!(!p.airborne, "the lift starts in the ground glide phase");
         assert!(pos.y > 0.0, "the first tick of the glide already rises");
-        // 5.0 m at 0.1 m/tick: about 50 ticks, then the fixed amount is spent.
+        // 5.0 m at 0.074 m/tick (state 4) then 0.1007 m/tick (state 5): about 58 ticks,
+        // then the fixed amount is spent.
         for _ in 0..80 {
             step(&mut p, &input, &mut pos, &ground);
         }
@@ -2635,6 +2665,165 @@ mod tests {
         assert!(start_quick_boost(&mut p, false));
         assert!(!p.glide, "a normal High Boost clears the glide");
         assert!(!p.glide_qb);
+    }
+
+    #[test]
+    fn glide_neutral_stick_keeps_glide() {
+        // 0x8281ea30 / 0x8281e898: a neutral stick is a zero heading dot and stays inside the
+        // 100-degree gate, so releasing the stick must keep the Glide Boost (and glide-QB)
+        // alive with the body-forward heading and the current momentum.
+        let ctrl = acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 5001)
+            .map(|r| AcCtrlParam::calculate(&r.data))
+            .expect("design 5001");
+        let ground = Collision::with_hits(
+            vec![crate::collision::Plane {
+                y: 0.0,
+                layer: Layer::Ground,
+            }],
+            Vec::new(),
+        );
+        let mut p = AcMotion::new(ctrl);
+        p.boost = true;
+        p.glide = true;
+        p.en = p.en_max;
+        p.velocity = Vec3::NEG_Z * ctrl.glide_max_tick;
+        let mut pos = Vec3::ZERO;
+        let forward = InputFrame {
+            stick: Vec2::Y,
+            ..InputFrame::default()
+        };
+        let neutral = InputFrame::default();
+        for _ in 0..10 {
+            step(&mut p, &forward, &mut pos, &ground);
+        }
+        assert!(p.glide, "the glide is active before the stick is released");
+        for _ in 0..30 {
+            step(&mut p, &neutral, &mut pos, &ground);
+            assert!(
+                p.glide,
+                "neutral stick must not end the glide (0x8281ea30 / 0x8281e898)"
+            );
+        }
+        let horizontal = Vec2::new(p.velocity.x, p.velocity.z);
+        assert!(
+            (horizontal.length() - ctrl.glide_max_tick).abs() < 1e-3,
+            "neutral stick keeps the glide momentum, got {}",
+            horizontal.length()
+        );
+        assert!(
+            p.glide_lifting || pos.y > 0.0,
+            "the start ascent still runs"
+        );
+    }
+
+    #[test]
+    fn glide_quick_boost_neutral_stick() {
+        // The glide quick boost must survive a neutral stick through HighBoostState: the
+        // keep gate no longer requires `moving`, and the heading gate passes a zero stick.
+        let ctrl = acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 5001)
+            .map(|r| AcCtrlParam::calculate(&r.data))
+            .expect("design 5001");
+        let ground = Collision::with_hits(
+            vec![crate::collision::Plane {
+                y: 0.0,
+                layer: Layer::Ground,
+            }],
+            Vec::new(),
+        );
+        let mut p = AcMotion::new(ctrl);
+        p.boost = true;
+        p.glide = true;
+        p.en = p.en_max;
+        p.velocity = Vec3::NEG_Z * ctrl.glide_max_tick;
+        let mut pos = Vec3::ZERO;
+        let forward = InputFrame {
+            stick: Vec2::Y,
+            ..InputFrame::default()
+        };
+        for _ in 0..10 {
+            step(&mut p, &forward, &mut pos, &ground);
+        }
+        assert!(start_quick_boost(&mut p, true));
+        assert!(p.glide_qb);
+        let held_neutral = InputFrame {
+            qb_held: true,
+            ..InputFrame::default()
+        };
+        let neutral = InputFrame::default();
+        step(&mut p, &held_neutral, &mut pos, &ground);
+        step(&mut p, &held_neutral, &mut pos, &ground);
+        step(&mut p, &neutral, &mut pos, &ground);
+        assert!(p.qb.is_some(), "the neutral tap fires High Boost Phase 1");
+        for _ in 0..300 {
+            step(&mut p, &neutral, &mut pos, &ground);
+            assert!(
+                p.glide,
+                "the glide quick boost survives a neutral stick through the burst"
+            );
+        }
+        assert!(p.qb.is_none(), "the burst ends");
+        assert!(p.glide, "the glide resumes after the neutral-stick burst");
+    }
+
+    #[test]
+    fn glide_phase4_and_phase5_rise_rates_match_360() {
+        // 0x8281dd28 feeds the ascent from the two phase movers. private/xenia/glide_cap.jsonl:
+        // state 4 climbs 23.230 -> ~25.7 m in 0.5 s (~0.074 m/tick), state 5 finishes
+        // 25.972 -> 28.230 m at 0.1007 m/tick.
+        let ctrl = acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 5001)
+            .map(|r| AcCtrlParam::calculate(&r.data))
+            .expect("design 5001");
+        assert!((ctrl.glide_rise_ground_tick - 0.074).abs() < 1e-6);
+        assert!((ctrl.glide_rise_tick - 0.1007).abs() < 1e-6);
+        let ground = Collision::with_hits(
+            vec![crate::collision::Plane {
+                y: 0.0,
+                layer: Layer::Ground,
+            }],
+            Vec::new(),
+        );
+        let mut p = AcMotion::new(ctrl);
+        p.boost = true;
+        p.glide = true;
+        p.en = p.en_max;
+        p.velocity = Vec3::NEG_Z * ctrl.glide_max_tick;
+        let mut pos = Vec3::ZERO;
+        let input = InputFrame {
+            stick: Vec2::Y,
+            ..InputFrame::default()
+        };
+        step(&mut p, &input, &mut pos, &ground);
+        assert_eq!(p.glide_phase, GlidePhase::Ground);
+        assert!(
+            (pos.y - 0.074).abs() < 1e-3,
+            "state 4 rises at 0.074 m/tick, got {}",
+            pos.y
+        );
+        for _ in 1..29 {
+            step(&mut p, &input, &mut pos, &ground);
+        }
+        assert_eq!(
+            p.glide_phase,
+            GlidePhase::Ground,
+            "state 4 still drives the mover at 29 ticks"
+        );
+        let before_switch = pos.y;
+        step(&mut p, &input, &mut pos, &ground);
+        assert_eq!(p.glide_phase, GlidePhase::Air);
+        let air_step = pos.y - before_switch;
+        assert!(
+            (air_step - 0.1007).abs() < 1e-3,
+            "state 5 rises at 0.1007 m/tick, got {air_step}"
+        );
     }
 
     #[test]
@@ -3640,7 +3829,10 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(swing_at, 4, "charge must hand off to swing on action step 4");
+        assert_eq!(
+            swing_at, 4,
+            "charge must hand off to swing on action step 4"
+        );
         assert_eq!(
             recovery_at,
             swing_at + 7,
@@ -3716,7 +3908,11 @@ mod tests {
         p.velocity = Vec3::new(0.0, 0.0, -100.0 / TICK_TO_KMH);
         assert!(p.start_blade(blade_test_launch(Some(Vec3::new(0.0, 4.0, -25.0)), true)));
         let b = p.blade.as_ref().unwrap();
-        assert!((b.max_dash_ticks - 6.0).abs() < 1e-3, "{}", b.max_dash_ticks);
+        assert!(
+            (b.max_dash_ticks - 6.0).abs() < 1e-3,
+            "{}",
+            b.max_dash_ticks
+        );
     }
 
     #[test]

@@ -336,12 +336,16 @@ in order:
     (`sheets/ac_ctrl_calc.csv`). The activation ascends by a fixed amount: `0x8281dd28`
     clamps the rise at glide block (+0x288) word +0x0 = **5.0 m** (`glide_lift_height`, built
     from the param table `+0x468` x f30 by `0x82821af0`) above the activation height (block
-    +0x2c = object `+0x2b4`, seeded by `0x8281f8c0`), stepping at `0.1 m/tick`. The ascent
-    spans both phases: Xenia probe `private/xenia/glide_cap.jsonl` stays in state 4 for 0.5 s
-    (23.230 -> ~25.7 m) and state 5 finishes the climb to 28.230 m at 0.1007 m/tick. The
-    runtime now switches phase at 0.5 s, marks the AC airborne then (the start clip hands over
-    to the air entry while still rising), and caps the absolute lift at activation + 5.0 m;
-    leaving a ledge after the ascent adds no further rise. On the ground: `glide_start` (acmotion row 217)
+    +0x2c = object `+0x2b4`, seeded by `0x8281f8c0`). Done: the rise is phase-split (state 4
+    `glide_rise_ground_tick` = 0.074 m/tick, state 5 `glide_rise_tick` = 0.1007 m/tick) with the
+    `0x8281dd28` proportional cap (`glide_rise_tau` = 0.05 s; predicted `y + delta*60*tau`, and
+    when it would pass activation + 5.0 m the step becomes `(remaining/tau)/60` clamped to
+    +/- glide max), so the last metres taper instead of snapping. The ascent spans both phases:
+    Xenia probe `private/xenia/glide_cap.jsonl` stays in state 4 for 0.5 s (23.230 -> ~25.7 m)
+    and state 5 finishes the climb to 28.230 m. The runtime switches phase at 0.5 s, marks the
+    AC airborne then (the start clip hands over to the air entry while still rising), and caps
+    the absolute lift at activation + 5.0 m; leaving a ledge after the ascent adds no further
+    rise. On the ground: `glide_start` (acmotion row 217)
     then `glide` (row 218, 360-frame wheel, booster clip 1). In the air: one directional entry
     (rows 223-230, anims 63-70, 30 frames, sector `0x82825918` / builder `0x82883c80`) then
     `glide_air` (row 222 ç©ºä¸­æµ®éŠ, anim 62, 360-frame wheel, booster clip 3, builder
@@ -351,7 +355,11 @@ in order:
     return 0 and end the glide when `cos(stick - velocity) < -sin(block +0x20)`; the block angle
     is a 10 deg allowance (Xenia probe `private/xenia/glide_gate.jsonl`: 0.17453292 rad at both
     entries), so the stick may sit up to 100 deg off the current velocity
-    (`sheets/ac_ctrl_calc.csv` `glide_turn_cone`). The air entry also seeds the mover: horizontal
+    (`sheets/ac_ctrl_calc.csv` `glide_turn_cone`). Done: a neutral stick is a zero dot (always
+    inside the cone), and the early keep gate no longer requires `moving`, so Glide Boost and
+    glide-QB stay active when the stick is released and keep the body-forward heading/momentum
+    (tests `glide_neutral_stick_keeps_glide`, `glide_quick_boost_neutral_stick`). The air entry
+    also seeds the mover: horizontal
     acceleration from the thrust block `+0x2cc` (recomputed per tick here), while `+0x1e8` is
     copied from `+0x2dc`, the lift accumulator that `0x8281db00` advances and `0x8281dd28` stops
     at activation + 5.0 m (`glide_cap.jsonl` reads 0.00226 at the state-5 entry, then 0 at the
@@ -365,9 +373,8 @@ in order:
     `Pilot::glide_qb` keeps `glide`/the phase timer/lift through the burst so the glide resumes;
     SHOT telemetry reports `glide_qb`. Done: the action-40 ribbon
     trails (f0000134, 3 starts from `0x828a8088`, dummies 153/155/156/213/218/223 in TAE anims
-    63-70) render in `sfx.rs`. Left: the exact state-4 vertical rate (the runtime shares
-    `glide_rise_tick` across both phases; the probe's state-4 leg is ~0.074 m/tick vs 0.1007 in
-    state 5) and damage rows 239-242 / 246-247 (not played).
+    63-70) render in `sfx.rs`. Done: state-4/state-5 rise split and neutral-stick keep (above).
+    Left: damage rows 239-242 / 246-247 (not played).
   - **Glide Boost VFX 1:1** (action-40 ribbon `f0000134`, `acvd-game::sfx`): action 40 is the
     Tracer, traced (see Done "Glide Boost start ascent & ribbon trail"): registered at
     `0x83198538`, def reader `0x835b3e10`, per-segment update `0x83197e90` -> `0x835b48f0` ->
@@ -380,7 +387,13 @@ in order:
     tangents; the rewrite uses the camera) and compare to `private/xenia/shots/glide_{1,2,3}s6.png`.
     The CLI cannot stagger Ctrl after boost (`--hold v,w,ctrl` leaves `glide=0`), so the live
     capture needs a recipe or a staged input. `--sfx 134` preview is a dead end (spawns 20 m
-    ahead, `total_active_sfx=0`).
+    ahead, `total_active_sfx=0`). Done (Session 1): `BoostMode` 0/1/3/4/5 dispatch in `sfx.rs`
+    (300/301/302/299; 131/120 at scale 1.0 with group intensity; 119 @0.7; 137 @0.7; 766 @1.5
+    plus the `0x82891ce8` 303/304/305 QB selector), with `booster_mode_ids_match_360`,
+    `wall_jump_uses_137`, `kick_uses_119`, `qb_flash_selector_matches_360`. Phase 3 (Session 2)
+    still owns: action 107 radial blur (`Sfx_BlurType1.fpo`) HDR/post-process wiring, the exact
+    two-tangent action-40 cross-section, action 113/10 motion/spin rendering, and the live
+    consumer for the f131 group intensity.
   - High Boost / Boost Charge leftovers (burst phases, charge curve, decay, re-fire, and EN drain done; see
     Done "High Boost and Boost Charge" and "Generator Energy (EN) drain & recharge"): the
     boost-off ground walk-brake gate (`0x8283fc10` -> `0x82845590` -> `0x8283f3d0`, which holds

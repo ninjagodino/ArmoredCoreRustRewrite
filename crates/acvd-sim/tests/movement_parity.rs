@@ -3,6 +3,10 @@
 //! The expected values below were printed by `control::tests::phase0_parity_baseline` on the
 //! unmodified single-player code before `collision`/`damage`/`Pilot` moved into `acvd-sim`.
 //! They cover boost, a High Boost burst, turning, a jump, and a glide over flat ground.
+//!
+//! Tick 180 (mid-ascent) was updated for the 360 phase split: state 4 rises at 0.074 m/tick and
+//! state 5 at 0.1007 m/tick (`0x8281dd28`), so the y at 40 glide ticks is lower; the tick 220
+//! end state (5.0 m reached, vertical velocity 0) is unchanged.
 
 use acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES;
 use acvd_data::generated::ctrl::AcCtrlParam;
@@ -121,8 +125,8 @@ const BASELINE: [Checkpoint; 9] = [
     ),
     (
         180,
-        [-7.166524410, 13.958754539, -138.745849609],
-        [0.000000012, 0.100000001, -1.079566360],
+        [-7.166524410, 13.212454, -138.745849609],
+        [0.000000012, 0.100700, -1.079566360],
         -0.000000011,
         57023.281250000,
         true,
