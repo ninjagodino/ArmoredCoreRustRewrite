@@ -29,11 +29,11 @@ use acvd_data::generated::ac_unit::{
     AcAssemblyDesignSt, PARAM_ACMOTION_BIN, PARAM_ARMWEAPONAIMINFO_BIN,
 };
 use acvd_data::generated::bullet::{
-    BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN, BULLET_BULLETENERGY_BIN,
+    BullethitParamSt, BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN, BULLET_BULLETENERGY_BIN,
     BULLET_BULLETEXPLOSION_BIN, BULLET_BULLETMISSILE_BIN, BULLET_BULLETRIGID_BIN,
-    BULLET_BULLETSTATUSERROR_BIN, BullethitParamSt, PARAM_BULLETHITSEPARAM_BIN,
-    PARAM_BULLETHITSFXPARAM_BIN, PARAM_ENEMY_BULLET_ENEMYBULLETENERGY_BIN,
-    PARAM_ENEMY_BULLET_ENEMYBULLETMISSILE_BIN, PARAM_ENEMY_BULLET_ENEMYBULLETRIGID_BIN,
+    BULLET_BULLETSTATUSERROR_BIN, PARAM_BULLETHITSEPARAM_BIN, PARAM_BULLETHITSFXPARAM_BIN,
+    PARAM_ENEMY_BULLET_ENEMYBULLETENERGY_BIN, PARAM_ENEMY_BULLET_ENEMYBULLETMISSILE_BIN,
+    PARAM_ENEMY_BULLET_ENEMYBULLETRIGID_BIN,
 };
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::sfx::{PARAM_ACWEAPONSFXPARAM_BIN, PARAM_ENEMYWEAPONSFXPARAM_BIN};
@@ -3381,8 +3381,7 @@ fn apply_impact_blast(
         }
         let tpos = t_tf.translation + Vec3::Y * 4.0;
         if tpos.distance_squared(center) <= r2 {
-            let (res, lethal) =
-                health.apply_hit(blast.damage_type, power, recoil);
+            let (res, lethal) = health.apply_hit(blast.damage_type, power, recoil);
             health.record_hit_from(center);
             info!(
                 "OW blast hit {} ({}) -{:.0} AP ({:.0}/{:.0}){}",
@@ -3454,8 +3453,7 @@ fn apply_missile_impact_blast(
         }
         let tpos = t_tf.translation + Vec3::Y * 4.0;
         if tpos.distance_squared(center) <= r2 {
-            let (res, lethal) =
-                health.apply_hit(blast.damage_type, power, recoil);
+            let (res, lethal) = health.apply_hit(blast.damage_type, power, recoil);
             health.record_hit_from(center);
             info!(
                 "OW missile blast hit {} ({}) -{:.0} AP ({:.0}/{:.0}){}",
@@ -4553,7 +4551,10 @@ pub fn step_glue(
         return;
     }
     let dt = time.delta_secs();
-    let player_points: Vec<Vec3> = player.iter().map(|t| t.translation + Vec3::Y * 2.0).collect();
+    let player_points: Vec<Vec3> = player
+        .iter()
+        .map(|t| t.translation + Vec3::Y * 2.0)
+        .collect();
     let target_points: Vec<Vec3> = targets.iter().map(|t| t.translation).collect();
     for (e, mut glue, mut transform) in &mut glues {
         let points: &[Vec3] = match glue.owner {
@@ -4570,16 +4571,13 @@ pub fn step_glue(
             let terrain = collision.raycast_with_surface(prev, next, RayFilter::Bullet);
             let mut best: Option<(f32, Vec3, Vec3)> = None;
             for pos in points {
-                if let Some((t, hit, normal)) =
-                    damage::segment_hits_sphere(prev, next, *pos, 2.0)
-                {
+                if let Some((t, hit, normal)) = damage::segment_hits_sphere(prev, next, *pos, 2.0) {
                     if best.map_or(true, |(best_t, _, _)| t < best_t) {
                         best = Some((t, hit, normal));
                     }
                 }
             }
-            let hit = best
-                .or_else(|| terrain.map(|(t, pos, normal, _, _)| (t, pos, normal)));
+            let hit = best.or_else(|| terrain.map(|(t, pos, normal, _, _)| (t, pos, normal)));
             if let Some((_, pos, normal)) = hit {
                 glue.sim.attach(pos, normal);
                 transform.translation = pos;
@@ -4895,7 +4893,8 @@ pub fn step_melee(
                     .map(|(_, t)| t)
             })
             .or(Some(&fallback_hilt));
-            let origin = hilt_gt.map_or(cur_pos + Vec3::Y * 4.5 + forward * 2.0, |t| t.translation());
+            let origin =
+                hilt_gt.map_or(cur_pos + Vec3::Y * 4.5 + forward * 2.0, |t| t.translation());
 
             // Blade trail / laser beam FFX (e.g. 4104/4211/4216) follows the animated
             // hilt..tip span every swing tick (`0x828a3988` 4-point blade transform), not the
@@ -4911,9 +4910,7 @@ pub fn step_melee(
                         Sfx::new(blade.launch.trail_fx),
                         pose,
                         segment,
-                        BladeTrail {
-                            reach: trail_reach,
-                        },
+                        BladeTrail { reach: trail_reach },
                     ));
                     blade.trail_spawned = true;
                 }
@@ -4937,14 +4934,8 @@ pub fn step_melee(
                 if prop.broken || blade.hit_props.contains(&entity.to_bits()) {
                     continue;
                 }
-                if damage::swept_sphere_hits_sphere(
-                    origin,
-                    tip,
-                    sweep_r,
-                    prop.center,
-                    prop.radius,
-                )
-                .is_some()
+                if damage::swept_sphere_hits_sphere(origin, tip, sweep_r, prop.center, prop.radius)
+                    .is_some()
                     && blade.try_hit_prop(entity.to_bits())
                 {
                     // `0x8298fd00` behavior 5 reads BulletBladeSt +0x22 into the
@@ -5511,7 +5502,9 @@ fn enemy_flight(id: u32, init_speed: f32) -> (Kind, Flight, Option<MissileFlight
 /// `WEAPONSOUND_PARAM_ST` row (`0x82892790` -> ParamFile 0x15). The 360 controller
 /// `0x82893ec0` reads the cue halfwords at +0x2/+0x4/+0x6/+0xA/+0xC/+0xE/+0x10 and
 /// `0x82893624` reads `se_range_type` at +0x12.
-fn weapon_sound_row(hit_id: u32) -> Option<&'static acvd_data::generated::sound::WeaponsoundParamSt> {
+fn weapon_sound_row(
+    hit_id: u32,
+) -> Option<&'static acvd_data::generated::sound::WeaponsoundParamSt> {
     find(PARAM_ACWEAPONSOUNDPARAM_BIN, hit_id).map(|r| &r.data)
 }
 
@@ -6312,8 +6305,7 @@ impl WeaponArmRig {
         blade: Option<&acvd_sim::motion::BladeAction>,
         frames: f32,
     ) -> Vec<pose::TaeFired> {
-        let body_blade = blade
-            .is_some_and(|b| b.launch.body_action == 221);
+        let body_blade = blade.is_some_and(|b| b.launch.body_action == 221);
         self.blade_body = body_blade;
         let active = blade.is_some_and(|b| {
             b.launch.body_action == 221
@@ -6835,12 +6827,7 @@ impl WeaponAnims {
 
     /// Plays the hand-blade `_a.bnd.dcx` extension clip (`hr0150` held charge/swing/recovery
     /// or `hr2810` held charge/swing/recovery) on the weapon in `hand`.
-    fn play_hand_blade(
-        &mut self,
-        hand: Hand,
-        phase: acvd_sim::motion::BladePhase,
-        frames: f32,
-    ) {
+    fn play_hand_blade(&mut self, hand: Hand, phase: acvd_sim::motion::BladePhase, frames: f32) {
         if let Some(rig) = self
             .rigs
             .iter_mut()
@@ -7297,9 +7284,7 @@ impl WeaponRig {
     fn blade_clip_for(&self, phase: acvd_sim::motion::BladePhase) -> (usize, bool) {
         let three = self.blade_clips[2].is_some();
         match phase {
-            acvd_sim::motion::BladePhase::Charge | acvd_sim::motion::BladePhase::Dash => {
-                (0, true)
-            }
+            acvd_sim::motion::BladePhase::Charge | acvd_sim::motion::BladePhase::Dash => (0, true),
             acvd_sim::motion::BladePhase::Swing => (if three { 1 } else { 0 }, false),
             acvd_sim::motion::BladePhase::Recovery => (if three { 2 } else { 1 }, false),
         }
@@ -7316,14 +7301,15 @@ impl WeaponRig {
         if phase == acvd_sim::motion::BladePhase::Recovery {
             if let Some(current) = self.blade_role {
                 if current != role {
-                    let (cur_frame, cur_last) = self.blade_clips[current]
-                        .as_ref()
-                        .map_or((0.0, 0.0), |clip| {
-                            (
-                                self.blade_frame.unwrap_or(0.0),
-                                clip.frames.saturating_sub(1) as f32,
-                            )
-                        });
+                    let (cur_frame, cur_last) =
+                        self.blade_clips[current]
+                            .as_ref()
+                            .map_or((0.0, 0.0), |clip| {
+                                (
+                                    self.blade_frame.unwrap_or(0.0),
+                                    clip.frames.saturating_sub(1) as f32,
+                                )
+                            });
                     if cur_frame < cur_last {
                         role = current;
                     }
@@ -9712,11 +9698,7 @@ mod tests {
             "left gun shoulder"
         );
         assert_eq!(
-            anims
-                .weapon_arm
-                .as_ref()
-                .expect("weapon_arm rig")
-                .phase,
+            anims.weapon_arm.as_ref().expect("weapon_arm rig").phase,
             WeaponArmPhase::Stowed
         );
 
@@ -9798,10 +9780,9 @@ mod tests {
         let design = &find(PARAM_ACASSEMBLYDRAWING_BIN, 6001)?.data;
         let built = assemble::assemble(AC_ASSEMBLY_DESIGN_ST_SLOTS, design);
         let arms_pl = built.placements.iter().find(|p| p.column == "arms")?;
-        let (_, rig) = acvd_render::rigged_model(disc, arms_pl.model.path, &|_| {
-            assemble::place_of(&[], None)
-        })
-        .ok()?;
+        let (_, rig) =
+            acvd_render::rigged_model(disc, arms_pl.model.path, &|_| assemble::place_of(&[], None))
+                .ok()?;
         let mut world = World::new();
         let joints: Vec<Entity> = (0..rig.bones.len())
             .map(|_| world.spawn_empty().id())
@@ -9876,7 +9857,11 @@ mod tests {
 
         let mut blade = blade_action_221(acvd_sim::motion::BladePhase::Charge);
         let _ = wa.sync_state_blade(&state, Some(&blade), 1.0);
-        assert_eq!(wa.phase, WeaponArmPhase::Deployed, "charge is not the attack");
+        assert_eq!(
+            wa.phase,
+            WeaponArmPhase::Deployed,
+            "charge is not the attack"
+        );
         assert_ne!(
             wa.active_clip().frames,
             40,
@@ -9905,7 +9890,10 @@ mod tests {
 
         blade.phase = acvd_sim::motion::BladePhase::Recovery;
         let _ = wa.sync_state_blade(&state, Some(&blade), 1.0);
-        assert_eq!(wa.frame, 39.0, "recovery must not restart or stretch a00_006");
+        assert_eq!(
+            wa.frame, 39.0,
+            "recovery must not restart or stretch a00_006"
+        );
 
         let _ = wa.sync_state_blade(&state, None, 1.0);
         assert_eq!(wa.phase, WeaponArmPhase::Deployed);
@@ -9949,10 +9937,9 @@ mod tests {
         }
         assert_eq!(wa.phase, WeaponArmPhase::Firing);
         assert!(
-            attack_events.iter().all(|e| !matches!(
-                e,
-                pose::TaeFired::Ffx { .. } | pose::TaeFired::Sound { .. }
-            )),
+            attack_events
+                .iter()
+                .all(|e| !matches!(e, pose::TaeFired::Ffx { .. } | pose::TaeFired::Sound { .. })),
             "am7020 attack TAE anim 6 must stay silent: {attack_events:?}"
         );
     }
@@ -10102,8 +10089,8 @@ mod tests {
         anims.weapon_arm.as_mut().unwrap().phase = WeaponArmPhase::Deployed;
         world.insert_resource(anims);
 
-        let sentinel =
-            Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)).with_rotation(Quat::from_rotation_z(0.37));
+        let sentinel = Transform::from_translation(Vec3::new(1.0, 2.0, 3.0))
+            .with_rotation(Quat::from_rotation_z(0.37));
         let driven: Vec<Entity> = entities
             .iter()
             .copied()
@@ -10136,7 +10123,10 @@ mod tests {
             .iter()
             .filter(|e| !armed.contains(e))
             .any(|e| *world.get::<Transform>(*e).unwrap() != sentinel);
-        assert!(non_armed_changed, "the body clip must still pose other joints");
+        assert!(
+            non_armed_changed,
+            "the body clip must still pose other joints"
+        );
 
         // Stowed: the arm chain returns to the body clip (hand-weapon aim IK can write it).
         world
@@ -10248,6 +10238,12 @@ mod tests {
         );
         let state = simw::WeaponArmState::for_part(7020);
         let blade = blade_action_221(acvd_sim::motion::BladePhase::Swing);
+        let torso_bone = motion
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.rest.as_ref().is_some_and(|r| r.name == "c_center"))
+            .expect("c_center body bone");
         world.insert_resource(anims);
         world.insert_resource(motion);
         let mut time = Time::<()>::default();
@@ -10256,7 +10252,7 @@ mod tests {
         let mut schedule = Schedule::default();
         schedule.add_systems((pose::animate, apply_weapon_arm).chain());
 
-        let socket = {
+        let socket = |name: &str| {
             let anims = world.resource::<WeaponAnims>();
             let wa = anims.weapon_arm.as_ref().expect("weapon arm rig");
             wa.joints
@@ -10265,11 +10261,22 @@ mod tests {
                     wa.skeleton.bones[*bone]
                         .rest
                         .as_ref()
-                        .is_some_and(|r| r.name == "r_armwepunit_07")
+                        .is_some_and(|r| r.name == name)
                 })
                 .map(|(entity, _)| *entity)
-                .expect("r_armwepunit_07 socket")
+                .unwrap_or_else(|| panic!("{name} socket"))
         };
+        let right_socket = socket("r_armwepunit_07");
+        let left_socket = socket("l_armwepunit_07");
+        let torso = entities
+            .iter()
+            .copied()
+            .find(|e| {
+                world
+                    .get::<Driven>(*e)
+                    .is_some_and(|d| d.bone == torso_bone)
+            })
+            .expect("c_center entity");
         let arm04 = arm_entities[loaded[arms_li]
             .rig
             .bones
@@ -10280,8 +10287,11 @@ mod tests {
             .get::<Transform>(arm04)
             .expect("arm04 transform")
             .rotation;
-        let mut tips = Vec::new();
+        let rest_torso = world_tf(&world, torso).rotation;
+        let mut right_tips = Vec::new();
+        let mut left_tips = Vec::new();
         let mut max_arm = 0.0f32;
+        let mut max_torso = 0.0f32;
         for tick in 0..=210 {
             {
                 let mut anims = world.resource_mut::<WeaponAnims>();
@@ -10293,8 +10303,16 @@ mod tests {
                 .resource_mut::<Time<()>>()
                 .advance_by(Duration::from_secs_f32(1.0 / 60.0));
             schedule.run(&mut world);
-            let tf = world_tf(&world, socket);
-            tips.push(blade_segment(&GlobalTransform::from(tf), 6.0).tip);
+            let torso_tf = world_tf(&world, torso);
+            max_torso = max_torso.max(torso_tf.rotation.angle_between(rest_torso).to_degrees());
+            let right_tf = world_tf(&world, right_socket);
+            let left_tf = world_tf(&world, left_socket);
+            right_tips.push(
+                blade_segment(&GlobalTransform::from(right_tf), 6.0).tip - torso_tf.translation,
+            );
+            left_tips.push(
+                blade_segment(&GlobalTransform::from(left_tf), 6.0).tip - torso_tf.translation,
+            );
             max_arm = max_arm.max(
                 world
                     .get::<Transform>(arm04)
@@ -10304,15 +10322,28 @@ mod tests {
                     .to_degrees(),
             );
         }
-        let mut max = 0.0f32;
-        for i in 0..tips.len() {
-            for j in i + 1..tips.len() {
-                max = max.max(tips[i].distance(tips[j]));
+        let max_pair = |tips: &[Vec3]| {
+            let mut max = 0.0f32;
+            for i in 0..tips.len() {
+                for j in i + 1..tips.len() {
+                    max = max.max(tips[i].distance(tips[j]));
+                }
             }
-        }
+            max
+        };
+        let right_sweep = max_pair(&right_tips);
+        let left_sweep = max_pair(&left_tips);
         assert!(
-            max > 2.0,
-            "Vendetta blade tip must sweep across the front arc, got {max:.2} m"
+            right_sweep > 2.0,
+            "Vendetta right blade tip must sweep >2 m relative to the torso, got {right_sweep:.2} m"
+        );
+        assert!(
+            left_sweep > 2.0,
+            "Vendetta left blade tip must sweep >2 m relative to the torso, got {left_sweep:.2} m"
+        );
+        assert!(
+            max_torso > 20.0,
+            "the body physical clip must twist c_center >20 deg, got {max_torso:.1} deg"
         );
         assert!(
             max_arm > 20.0,
@@ -10371,8 +10402,7 @@ mod tests {
         );
         let a = blade_trail_transform(&hilt, 10.0);
         let b = blade_trail_transform(&turned, 10.0);
-        let expected = Vec3::new(2.0, 5.0, -3.0)
-            + Quat::from_rotation_y(0.9) * Vec3::NEG_Z * 10.0;
+        let expected = Vec3::new(2.0, 5.0, -3.0) + Quat::from_rotation_y(0.9) * Vec3::NEG_Z * 10.0;
         assert!(
             (a.translation - Vec3::new(2.0, 5.0, -13.0)).length() < 1e-4,
             "tip must extend along the weapon -Z: {:?}",
@@ -10515,7 +10545,11 @@ mod tests {
         let mut pile = make(skel15, [Some(a10), Some(a11), None]);
         pile.play_blade(acvd_sim::motion::BladePhase::Charge, 1.0);
         assert_eq!(pile.blade_role, Some(0));
-        assert_eq!(pile.blade_frame, Some(0.0), "charge holds the retracted pile");
+        assert_eq!(
+            pile.blade_frame,
+            Some(0.0),
+            "charge holds the retracted pile"
+        );
         for _ in 0..14 {
             pile.play_blade(acvd_sim::motion::BladePhase::Swing, 1.0);
         }
@@ -10540,7 +10574,11 @@ mod tests {
         let mut blade = make(skel28, [Some(a20), Some(a21), Some(a22)]);
         blade.play_blade(acvd_sim::motion::BladePhase::Charge, 1.0);
         assert_eq!(blade.blade_role, Some(0));
-        assert_eq!(blade.blade_frame, Some(0.0), "charge does not extend the blade");
+        assert_eq!(
+            blade.blade_frame,
+            Some(0.0),
+            "charge does not extend the blade"
+        );
         for _ in 0..14 {
             blade.play_blade(acvd_sim::motion::BladePhase::Swing, 1.0);
         }
@@ -10558,8 +10596,15 @@ mod tests {
             blade.play_blade(acvd_sim::motion::BladePhase::Recovery, 1.0);
         }
         assert_eq!(blade.blade_role, Some(2), "hr2810 recovery plays a00_022");
-        assert_eq!(blade.blade_frame, Some(44.0), "a00_022 reaches its last frame");
-        assert_eq!(blade_ticks, 165, "hr2810 swing+reelback is 165 ticks / 2.75 s");
+        assert_eq!(
+            blade.blade_frame,
+            Some(44.0),
+            "a00_022 reaches its last frame"
+        );
+        assert_eq!(
+            blade_ticks, 165,
+            "hr2810 swing+reelback is 165 ticks / 2.75 s"
+        );
         assert!(
             (blade_ticks as f32 / 60.0 - 2.75).abs() < 1e-6,
             "hr2810 swing+reelback is 2.75 s"
@@ -10603,8 +10648,7 @@ mod tests {
             return;
         };
         let load = |path: &str| clip_from_disc(&disc, path).expect(path);
-        let deployed =
-            load("model/ac/parts/arm/am7020/am7020_a.bnd.dcx|a00_001.ani");
+        let deployed = load("model/ac/parts/arm/am7020/am7020_a.bnd.dcx|a00_001.ani");
         let attack = load("model/ac/parts/arm/am7020/am7020_a.bnd.dcx|a00_006.ani");
         for bone in 0..deployed.bones.len().min(attack.bones.len()) {
             let a = deployed.bones[bone]
@@ -10664,9 +10708,7 @@ mod tests {
                 let mut prev_t: Option<Vec3> = None;
                 for half in 0..=clip.frames * 2 {
                     let frame = half as f32 * 0.5;
-                    let q = track
-                        .rotation(frame)
-                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    let q = track.rotation(frame).unwrap_or([0.0, 0.0, 0.0, 1.0]);
                     let t = track
                         .translation(frame)
                         .map(Vec3::from)
@@ -10687,6 +10729,179 @@ mod tests {
                     prev_t = Some(t);
                 }
             }
+        }
+    }
+
+    /// Programmatic audit of the disc `.ani` tracks behind the melee contract: each body
+    /// `acmotion` clip carries the torso/arm chain, while `am7020` `a00_006` carries only the
+    /// left/right `*_armwepunit_07` blade-hinge translation and leaves every other bone on its
+    /// 1-key bind track. The latter must never overwrite the moving body tracks.
+    #[test]
+    fn disc_melee_ani_tracks_match_the_360_body_subrig_split() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let Ok(disc) = Disc::open(&vfs::default_disc(&root)) else {
+            return;
+        };
+        let load = |path: &str| clip_from_disc(&disc, path).expect(path);
+        let bone = |clip: &ani::Anim, name: &str| -> usize {
+            clip.bones
+                .iter()
+                .position(|b| b.rest.as_ref().is_some_and(|r| r.name == name))
+                .unwrap_or_else(|| panic!("{name} bone"))
+        };
+        let stats = |clip: &ani::Anim, index: usize| -> (usize, f32, f32) {
+            let Some(first) = clip.bones[index].track.keys.first() else {
+                return (0, 0.0, 0.0);
+            };
+            let q = |k: &ani::Key| {
+                if clip.euler {
+                    ani::euler_quat(k.rotation)
+                } else {
+                    ani::quat(k.rotation)
+                }
+            };
+            let first_q = q(first);
+            let mut max_ang = 0.0f32;
+            let mut max_pos = 0.0f32;
+            for k in &clip.bones[index].track.keys[1..] {
+                let kq = q(k);
+                let dot = first_q
+                    .iter()
+                    .zip(kq)
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+                    .abs()
+                    .clamp(0.0, 1.0);
+                max_ang = max_ang.max(2.0 * dot.acos().to_degrees());
+                if let (Some(a), Some(z)) = (k.translation, first.translation) {
+                    let d = Vec3::new(a[0][0] - z[0][0], a[0][1] - z[0][1], a[0][2] - z[0][2]);
+                    max_pos = max_pos.max(d.length());
+                }
+            }
+            (clip.bones[index].track.keys.len(), max_ang, max_pos)
+        };
+        let moves = |clip: &ani::Anim, index: usize| {
+            let (_, ang, pos) = stats(clip, index);
+            ang > 1.0 || pos > 0.001
+        };
+
+        let body = "model/ac/motion/motion_ow_disarm/acv_2_ver0000/acv_2_ver0000_a.bnd.dcx";
+        let body_skel = load(&format!("{body}|a01_000.ani"));
+        for (id, frames) in [
+            (150, 115),
+            (151, 115),
+            (152, 115),
+            (153, 115),
+            (154, 210),
+            (155, 210),
+            (156, 210),
+            (157, 210),
+            (172, 210),
+            (173, 210),
+            (174, 135),
+            (175, 115),
+            (176, 115),
+        ] {
+            let clip = load(&format!("{body}|a01_{id:03}.ani"));
+            assert_eq!(clip.frames, frames, "a01_{id:03} authored length");
+            let c_center = bone(&body_skel, "c_center");
+            let (keys, ang, _) = stats(&clip, c_center);
+            assert!(
+                keys > 1 && ang > 20.0,
+                "a01_{id:03} must carry the moving torso track, keys={keys} ang={ang:.1} deg"
+            );
+            let moving = (0..clip.bones.len()).filter(|&i| moves(&clip, i)).count();
+            assert!(
+                moving >= 40,
+                "a01_{id:03} must move the body skeleton, only {moving} moving tracks"
+            );
+        }
+
+        // The Vendetta physical right-hand body clip owns the whole arm chain; a00_006 only
+        // extends/retracts the blade hinge.
+        let vendetta = load(&format!("{body}|a01_156.ani"));
+        for name in [
+            "r_kata",
+            "r_arm01",
+            "r_arm02",
+            "r_arm03",
+            "r_arm04",
+            "r_armhand",
+        ] {
+            let index = bone(&body_skel, name);
+            assert!(
+                moves(&vendetta, index),
+                "a01_156 must move {name}; a00_006 must not own the main arm chain"
+            );
+        }
+
+        let arm = "model/ac/parts/arm/am7020/am7020_a.bnd.dcx";
+        let arm_skel = load(&format!("{arm}|a00_000.ani"));
+        let attack = load(&format!("{arm}|a00_006.ani"));
+        assert_eq!(attack.frames, 40, "am7020 a00_006 authored length");
+        let moving: Vec<&str> = (0..attack.bones.len())
+            .filter(|&i| moves(&attack, i))
+            .map(|i| {
+                arm_skel.bones[i]
+                    .rest
+                    .as_ref()
+                    .map_or("?", |r| r.name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            moving,
+            vec!["l_armwepunit_07", "r_armwepunit_07"],
+            "a00_006 may only move the two blade hinges"
+        );
+        let right = bone(&arm_skel, "r_armwepunit_07");
+        let (keys, ang, pos) = stats(&attack, right);
+        assert_eq!(keys, 36, "r_armwepunit_07 translation keys");
+        assert!(ang <= 1.0, "a00_006 must not rotate the blade hinge");
+        assert!(
+            (pos - 2.7069).abs() < 0.01,
+            "r_armwepunit_07 extends 2.7069 m, got {pos:.4} m"
+        );
+        let static_tracks = (0..attack.bones.len())
+            .filter(|&i| !moves(&attack, i))
+            .count();
+        assert_eq!(
+            static_tracks, 50,
+            "a00_006 still carries 50 static 1-key bind tracks"
+        );
+        for name in [
+            "l_kata",
+            "r_kata",
+            "l_arm01",
+            "l_arm02",
+            "l_armhand",
+            "r_arm01",
+            "r_arm02",
+            "r_armhand",
+        ] {
+            let index = bone(&arm_skel, name);
+            assert!(
+                !moves(&attack, index),
+                "a00_006 static {name} must not overwrite the moving body track"
+            );
+        }
+
+        for (binder, entry, frames, moving_min) in [
+            ("hr0150", "a00_010.ani", 30, 1),
+            ("hr0150", "a00_011.ani", 30, 2),
+            ("hr2810", "a00_020.ani", 14, 4),
+            ("hr2810", "a00_021.ani", 120, 4),
+            ("hr2810", "a00_022.ani", 45, 4),
+        ] {
+            let path = format!("model/ac/parts/hand/{binder}/{binder}_a.bnd.dcx|{entry}");
+            let clip = load(&path);
+            assert_eq!(clip.frames, frames, "{binder} {entry} authored length");
+            let moving = (0..clip.bones.len()).filter(|&i| moves(&clip, i)).count();
+            assert!(
+                moving >= moving_min,
+                "{binder} {entry} moving tracks {moving} < {moving_min}"
+            );
         }
     }
 
@@ -10751,7 +10966,10 @@ mod tests {
             .iter()
             .position(|b| b.rest.as_ref().is_some_and(|r| r.name == "blade"))
             .expect("blade bone");
-        let q0 = clip.bones[blade].track.rotation(0.0).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let q0 = clip.bones[blade]
+            .track
+            .rotation(0.0)
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         let max_rot = (0..=clip.frames)
             .filter_map(|f| clip.bones[blade].track.rotation(f as f32))
             .map(|q| quat_angle_deg(q0, q))
@@ -10763,11 +10981,7 @@ mod tests {
         let joint = skel
             .bones
             .iter()
-            .position(|b| {
-                b.rest
-                    .as_ref()
-                    .is_some_and(|r| r.name == "blade_joint_01")
-            })
+            .position(|b| b.rest.as_ref().is_some_and(|r| r.name == "blade_joint_01"))
             .expect("blade_joint_01");
         let t0 = clip.bones[joint].track.translation(0.0).expect("first key");
         let max_tr = (0..=clip.frames)

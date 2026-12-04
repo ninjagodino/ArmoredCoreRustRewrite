@@ -129,7 +129,7 @@ addr,name,summary,evidence
 0x828a3988,Blade_buildTransform,Builds the 4-point blade transform (hilt/tip/capsule) from the animated weapon and target.,x360dis 0x828a3988; docs/open.md melee
 0x828a4518,Blade_applyHits,"Iterates valid targets, builds blade transforms, writes 6 hit records via 0x828852b8 and applies damage.",x360dis 0x828a4518; 0x828852b8
 0x828ad010,BladeState_ctor,BladeState constructor/initialiser.,x360dis 0x828ad010
-0x828ad0b0,BladeState_dtor,BladeState teardown.,x360dis 0x828ad0b0
+0x828ad0b0,BladeState_update,"BladeState vtable 0x8209b720+0x6c update: dispatches phase function 0x83714024[phase] and adds dt to +0xc only when the phase did not change.","x360dis 0x828ad0b0: lwz 8(r31) phase, table 0x83714024, bctrl, then 0x828acd98 and fadds dt to 0xc; callers slot 0x8209b78c table 0x8209b720+0x6c"
 0x828ad328,Blade_entryRatio,Computes the entry-speed ratio for the blade dash from the horizontal speed.,x360dis 0x828ad328; 0x828ae9e0 caller
 0x828ad510,Blade_dashMax,Returns the blade dash max duration term used by Phase 0/1.,x360dis 0x828ad510; 0x828ae9e0
 0x828ad710,Blade_pitchClamp,Blade homing pitch clamp: reads NewAcBehavior +0x5b4 (2 deg) and converts to radians.,x360dis 0x828ad710; +0x5b4/+0x5b6
@@ -455,4 +455,13 @@ addr,name,summary,evidence
 0x828dd528,BulletRigid_step,"Rigid bullet flight step: reads AirCP +0x20/+0x24, Gravity +0x2c and Brake +0x34; never +0x18/+0x1c.","x360dis 0x828dd528: lfs 0x20/0x24/0x2c/0x34(r11=8(r31))"
 0x828dd708,BulletEnergy_step,"Energy bullet flight step: reads AirCP +0x20 only; never +0x18/+0x1c.","x360dis 0x828dd708: lfs 0x20(r9=8(r31)); damage path 0x8298be98"
 0x82990678,BulletDecoy_targetDispatch,"Dispatches a decoy candidate check to the missile vtable method (r5 = induction/random pair).","x360dis 0x82990678: lwz 0x74(r3) vtable slot, rotl/slwi 2, bctrl"
+0x82882d28,WeaponArm_clipBase,"Maps leg type to the am*_a clip base: 0..2 -> 0, 3/4 -> 0xa, 5 -> 0x14, 6 -> 0x1e.","x360dis 0x82882d28: cmpwi/clrlwi leg-type byte; used by 0x82882fa8 before adding the clip slot"
+0x82882fa8,WeaponArm_buildClipRequest,"Builds a weapon-arm clip request: +0 = clip base + slot, +4 = 0, +8 = f1 blend frames, +0xc = 0.0, +0x10 = 1.0 request speed.","x360dis 0x82882fa8 -> 0x82882d28 (base) + 0x82882a78 (stfs f1 8(r3), stfs f2 0xc, stfs f3 0x10); deploy 0x82883198 slot 4 f1=AcAnimParam+0xc 10.0, stow 0x82883228 slot 5 f1=+0x10 80.0"
+0x82883198,WeaponArm_requestDeploy,"Requests the base+4 unfold clip with the 10.0-frame blend; does not set a clip speed.","x360dis 0x82883198: bl 0x82882c90 (AcAnimParam id 0x10 +0xc), then 0x82882fa8(r5=4); 0x82000fc4 = 1.0 becomes request +0x10"
+0x82883228,WeaponArm_requestStow,"Requests the base+5 fold clip with the 80.0-frame blend; does not set a clip speed.","x360dis 0x82883228: bl 0x82882cc0 (AcAnimParam id 0x10 +0x10), then 0x82882fa8(r5=5); 0x82000fc4 = 1.0 becomes request +0x10"
+0x82852408,AcAnim_updateClip,"Advances a visible action clip: dt * clip_speed(+0x68, init 1.0) * request_speed(+0x44, request +0x10) into 0x8289a928.","x360dis 0x82852408: 0x82851fb0 reads +0x68, fmuls with 0x74->+0x44, fmuls f31 dt, bl 0x8289a928; 0x82c425f0 init stfs 1.0 at +0x68; 0x82c41d30 stfs f3 at +0x44"
+0x8289a928,AcAnim_advanceFrame,"Adds f1*60 to the clip frame at +0xc (wrapping once past duration +0x10).","x360dis 0x8289a928: lfs 0x10/0xc(r3), lfs 60.0 at 0x8200fce0, fmadds f1,f1,f13,f11, fsubs duration, bl 0x8239d618"
+0x828acf00,BladeGate_swingSeconds,"Reads AcAnimParam row 0 +0x5ac (u16) and scales by 0x82004408 = 1/60: the 12-frame swing/hit gate.","x360dis 0x828acf00: 0x82330c38(_,0) then lhz 0x5ac, extsw/fcfid, lfs 1/60 0x82004408, fmuls; called by Blade Phase 2 0x828af1c8"
+0x828acf50,BladeGate_recoverySeconds,"Reads AcAnimParam row 0 +0x5ae (u16) and scales by 0x82004408 = 1/60: the 30-frame recovery gate.","x360dis 0x828acf50: 0x82330c38(_,0) then lhz 0x5ae, extsw/fcfid, lfs 1/60 0x82004408, fmuls; called by Blade Phase 2 0x828af1c8"
+0x8283c8d0,ActionAnim_lookupClip,"Resolves a body action's clip id: manager [+8] + clip table offset [+0xfc] + index, tail-calls 0x8289a6b8.","x360dis 0x8283c8d0: lwz 8(r3), lwz 0xfc(r3), add r4, b 0x8289a6b8; caller 0x8283c9a0 then advances 0x8289a928"
 

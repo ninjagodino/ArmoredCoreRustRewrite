@@ -466,7 +466,10 @@ pub enum GluePhase {
 pub enum GlueStep {
     None,
     /// Spawn the `BulletID` payload (`0x828e7e80`) along `dir`.
-    Payload { bullet_id: u32, dir: Vec3 },
+    Payload {
+        bullet_id: u32,
+        dir: Vec3,
+    },
     /// Fire `count` children of `bullet_id` in one salvo (`0x828de0c8`).
     Salvo {
         bullet_id: u32,
@@ -696,11 +699,7 @@ impl Glue {
     }
 
     /// State 0/1 `0x828e8038` / `0x828e8758`: fuse, payload delay, and salvo timing.
-    pub fn step_attached(
-        &mut self,
-        dt: f32,
-        targets: &[(crate::ids::NetId, Vec3)],
-    ) -> GlueStep {
+    pub fn step_attached(&mut self, dt: f32, targets: &[(crate::ids::NetId, Vec3)]) -> GlueStep {
         let positions: Vec<Vec3> = targets.iter().map(|(_, pos)| *pos).collect();
         self.step_attached_pos(dt, &positions)
     }
@@ -4134,6 +4133,12 @@ mod tests {
             acvd_data::generated::tuning::AC_ANIM_PARAM.weapon_arm_stow_speed,
             WEAPON_ARM_STOW_BLEND_FRAMES
         );
+        assert_eq!(WEAPON_ARM_DEPLOY_BLEND_FRAMES, 10.0);
+        assert_eq!(WEAPON_ARM_STOW_BLEND_FRAMES, 80.0);
+        assert_eq!(
+            WEAPON_ARM_FRAME_STEP, 1.0,
+            "0x82852408 -> 0x8289a928: 1.0 clip speed * 1.0 request speed * 60"
+        );
         assert_eq!(WEAPON_ARM_DEPLOY_SPEED, WEAPON_ARM_FRAME_STEP);
         assert_eq!(WEAPON_ARM_STOW_SPEED, WEAPON_ARM_FRAME_STEP);
         let mut state = WeaponArmState::default();
@@ -4222,6 +4227,54 @@ mod tests {
         assert_eq!(long.phase, WeaponArmPhase::Deploying);
         long.step(true, false, false, false);
         assert_eq!(long.phase, WeaponArmPhase::Deployed, "320 frames / 1");
+    }
+
+    /// Deploy and stow both advance one authored clip frame per 60 Hz tick (`0x82852408`
+    /// -> `0x8289a928`), so the 290/300/320-frame `a00_004`/`a00_005` clips take exactly
+    /// 290/300/320 ticks (4.833/5.000/5.333 s). The `10.0`/`80.0` AcAnimParam values are
+    /// crossfade lengths, not frame steps.
+    #[test]
+    fn weapon_arm_deploy_and_stow_ticks_match_the_authored_clip_lengths() {
+        for (part, frames) in [(7110, 290u32), (7020, 300), (7510, 320)] {
+            let seconds = frames as f32 / WEAPON_ARM_TICK_HZ;
+            let authored_seconds = match frames {
+                290 => 4.833_333_5,
+                300 => 5.0,
+                _ => 5.333_333_5,
+            };
+            assert!((seconds - authored_seconds).abs() < 1e-4);
+
+            let mut state = WeaponArmState::for_part(part);
+            state.step(true, true, false, false);
+            assert_eq!(state.phase, WeaponArmPhase::Deploying);
+            let mut deploy_ticks = 1u32;
+            while state.phase == WeaponArmPhase::Deploying {
+                state.step(true, false, false, false);
+                deploy_ticks += 1;
+                assert!(deploy_ticks <= frames + 2, "deploy {part} did not settle");
+            }
+            assert_eq!(deploy_ticks, frames, "deploy {part} clip frames");
+            assert_eq!(state.phase, WeaponArmPhase::Deployed);
+
+            state.step(true, true, false, false);
+            assert_eq!(state.phase, WeaponArmPhase::Stowing);
+            let mut stow_ticks = 1u32;
+            while state.phase == WeaponArmPhase::Stowing {
+                state.step(true, false, false, false);
+                stow_ticks += 1;
+                assert!(stow_ticks <= frames + 2, "stow {part} did not settle");
+            }
+            assert_eq!(stow_ticks, frames, "stow {part} clip frames");
+            assert_eq!(state.phase, WeaponArmPhase::Stowed);
+            assert!(
+                (deploy_ticks as f32 / WEAPON_ARM_TICK_HZ - seconds).abs() < 1e-4,
+                "deploy {part} must take {seconds} s"
+            );
+            assert!(
+                (stow_ticks as f32 / WEAPON_ARM_TICK_HZ - seconds).abs() < 1e-4,
+                "stow {part} must take {seconds} s"
+            );
+        }
     }
 
     /// A render-rate accumulator must produce the same wall-clock transition at 60, 144 and

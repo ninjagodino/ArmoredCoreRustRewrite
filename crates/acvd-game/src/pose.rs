@@ -1180,9 +1180,7 @@ pub fn build(disc: &Disc, parts: &[Loaded]) -> Result<Built> {
         p.placement.column == "arms"
             && acvd_data::part_field(p.placement.part as i64, 2, "is_weapon_arm") != 0.0
             && p.rig.bones[j - first[pi]].parent.is_some()
-            && p.rig.bones[j - first[pi]]
-                .name
-                .contains("_armwepunit")
+            && p.rig.bones[j - first[pi]].name.contains("_armwepunit")
     };
 
     // Each clip bone claims the first part bone of its name, or becomes a joint of its own.
@@ -1748,10 +1746,7 @@ pub(crate) fn spawn_for_test(world: &mut World, ac: Entity, built: &Built) -> Ve
         let (s, r, t) = local.to_scale_rotation_translation();
         let transform = to_transform(t, r, s);
         let mut e = world.entity_mut(entities[j]);
-        e.insert((
-            transform,
-            ChildOf(spec.parent.map_or(ac, |p| entities[p])),
-        ));
+        e.insert((transform, ChildOf(spec.parent.map_or(ac, |p| entities[p]))));
         if let Some(bone) = spec.bone {
             let absolute = spec.parent.is_none_or(|p| built.joints[p].virtual_bone);
             e.insert(Driven {
@@ -1787,9 +1782,7 @@ pub fn animate(
     // The built-in weapon arm owns the main arm chain while it is out, and during body blade
     // action 221 (am7020 Vendetta). Leave those joints to `WeaponArmRig`, which writes after
     // this system, so the body blade clip cannot fight the authored `a00_006`.
-    let mask_weapon_arm = anims
-        .as_ref()
-        .is_some_and(|a| a.weapon_arm_owns_chain());
+    let mask_weapon_arm = anims.as_ref().is_some_and(|a| a.weapon_arm_owns_chain());
     let dt = time.delta_secs().min(0.1);
     m.tae_events.clear();
     let frames = m.clip.frames.max(1) as f32;
@@ -2681,11 +2674,12 @@ mod tests {
         schedule.add_systems(animate);
 
         // Laser (right hand), physical/pile (left hand), and am7020 Vendetta (body action 221
-        // uses the physical right-hand blade rows). Charge and swing share one clip id.
-        for (charge_row, swing_row, label) in [
-            (102, 103, "laser blade"),
-            (293, 294, "physical blade/heat pile"),
-            (295, 296, "am7020 Vendetta"),
+        // uses the physical right-hand blade rows). Charge and swing share one clip id; the
+        // expected length is the disc `.ani` clip length, not a 14/18-tick compressed window.
+        for (charge_row, swing_row, label, clip_frames) in [
+            (102, 103, "laser blade", 115u32),
+            (293, 294, "physical blade/heat pile", 210),
+            (295, 296, "am7020 Vendetta", 210),
         ] {
             let charge = acvd_data::find(PARAM_ACMOTION_BIN, charge_row)
                 .expect("charge row")
@@ -2702,10 +2696,19 @@ mod tests {
                 let mut m = world.resource_mut::<Motion>();
                 m.play(&disc, charge.anim_id, false, 1.0, [0.0; 8])
                     .expect("charge clip");
+                assert_eq!(
+                    m.clip.frames, clip_frames,
+                    "{label}: authored acmotion clip length"
+                );
+                assert_eq!(m.speed, 1.0, "{label}: body clip plays at 1.0x");
                 // Charge is 5/60 s (6 ticks); keep the clip's wind-up clock.
                 m.frame = 6.0;
                 m.play(&disc, swing.anim_id, false, 1.0, [0.0; 8])
                     .expect("swing clip");
+                assert_eq!(
+                    m.clip.frames, clip_frames,
+                    "{label}: swing keeps the authored clip"
+                );
                 assert!(
                     (m.frame - 6.0).abs() < 1e-4,
                     "{label}: Swing restarted the shared body clip at f{}",

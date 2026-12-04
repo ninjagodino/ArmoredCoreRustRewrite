@@ -692,49 +692,6 @@ in order:
     (`kick_hit_tick_stays_in_history_after_hit_applied`). Remaining follow-up: remote ACs
     present the physical/laser blade body clip and trail FFX but not the weapon-arm `a00_006`
     arm clip.
-  - **Melee animation/FFX audit (2026-11-28, uncommitted):** fixed hand-blade clip transitions
-    with a 4-tick local-transform crossfade (`WeaponRig::apply_animated`), held the charge pose
-    until Swing, and made Swing/Recovery advance to the authored extension frames
-    (`a00_010` f13+, `a00_021` f105-120, `a00_022` f40-44) instead of cutting off at the phase
-  boundary. `ani::Track::rotation` now normalizes endpoints before Hermite and keeps tangent
-  sign flips canonical. `BladeTrail` now carries `sfx::BladeSegment`; weapon-arm swings fall
-  back to the `*_armwepunit_07` FLVER dummies when there is no hand hardpoint, and `sfx`
-  stretches `s4014`/`s4171` action-61 energy cores from live hilt..tip and anchors action-40
-  ribbons on the live tip. Tests:     `hand_blade_clips_reach_extension_frames_on_swing_and_recovery`,
-  `melee_animation_tracks_have_no_single_frame_jumps`,
-  `weapon_arm_attack_entry_matches_deployed_pose`,
-  `weapon_arm_attack_missing_translation_tracks_use_rest_not_zero`,
-  `to_transform_is_the_same_x_mirror_as_the_render_bind`,
-  `laser_blade_beam_and_ribbon_draw_from_a_live_hilt_tip_segment`. The two-capture budget
-  remains spent on `--hold f`, which does not deploy the arm (`wep_arm=1 phase=0 frame=0`);
-  live swing/beam/ribbon look is still user-checkable without another capture.
-- **Melee torso layering fix (2026-11-28, uncommitted):** the torso was not frozen by the
-  weapon-arm mask or Core Control. `Motion::play` restarted every non-looping clip on a state
-  change, but blade Charge/Swing/Recovery share one `acmotion` clip (`a01_150`/`152`/`154`/`156`),
-  so Swing replayed f0 and the 12-tick window never reached the authored f18-60 torso keys;
-  only the early leg keys animated. The clip clock now continues when the same non-looping
-  clip is already mid-playback. Blade rows also hard-zero the residual Core Control
-  (`b_disable_core_ctrl`) and clear any upper-layer stance. `melee_swing_twists_core_from_the_shared_body_clip`
-  checks laser, physical/pile, and Vendetta `am7020` at the real 6-charge + 12-swing tick
-  window; `weapon_arm_mask_covers_arms_but_not_torso` keeps `c_center`/`core`/`head` and the
-  shoulder roots on the body clip. Workspace tests, `tools/check-headless.ps1`, and
-  `acvd-index audit` pass; live look is still to be confirmed.
-- **Vendetta arm ownership + 1.0x melee clips (2026-11-28, uncommitted):** dumping `a00_006`
-  against `a01_154..157` shows `a00_006` rotates no `l_kata`/`r_kata` or `*_arm01..hand`
-  tracks; its only moving keys are the `r_armwepunit_07` translation (2.71 m). The body
-  physical clip owns the arm chain, so `WeaponArmRig` now leaves `*_armroot`/`*_arm01..hand`
-  to `pose::animate` during body action 221 and writes only `*_armwepunit_*`. The new
-  `vendetta_blade_tip_sweeps_the_front_arc` test checks `r_arm04` rotates >20 deg and the
-  animated `r_armwepunit_07` blade tip sweeps >2.0 m.
-- **Melee clip duration:** `+0x5ac` (12) / `+0x5ae` (30) are BladeState hit/phase gates
-  (0x828acf00/0x828acf50 multiply the u16 by 1/60), not the visible action length. The
-  hand clips now advance 1.0 clip frame per 60 Hz tick and finish the swing clip before
-  switching to recovery; the BladeAction stays alive until the body `acmotion` clip ends
-  (laser `a01_150..153/175/176` = 115 frames = 1.917 s; physical
-  `a01_154..157/172/173` = 210 frames = 3.5 s). `laser_reelback_runs_to_the_115_frame_body_clip`
-  and `physical_reelback_runs_to_the_210_frame_body_clip` pin those durations, and
-  `hand_blade_clips_play_at_one_frame_per_tick_and_sequence_recovery` pins hr0150 = 60 ticks
-  (1.0 s) and hr2810 = 165 ticks (2.75 s).
   - Firing clips: `ready_position` (+0x153) and `weapon_kind` (+0x0f) are on the sheet. The
     arm clip request is `AimArm` `0x8284a570` -> `0x8289e808` -> `0x82882ad0` (clip 1) for a held
     hand weapon, and the shoulder-slot branch of the part shoot handler `0x8289de30`
