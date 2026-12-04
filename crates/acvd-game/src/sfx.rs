@@ -731,6 +731,20 @@ fn int(l: &ParamList, i: usize) -> i32 {
     }
 }
 
+/// FFX `Arg(group, index)` (param kinds 44..47, 59, 60, 66, 71, 87) is a reference into the
+/// effect instance's argument bank. The arg forwarder `0x830f0080`/`0x830f03a8` resolves it
+/// through `0x8311f258`, which serves banks 1 (ints at `+0x50`), 2 (floats at `+0x7c`) and 3
+/// (vectors at `+0x90`/`+0x80`) and returns null for every other group. The shipped boost
+/// effects author `Arg(5,0)` on actions 10/28/71; a handler that reads the slot gets the raw
+/// `(group, index)` pair so the null bank-5 reference is accounted for without inventing a
+/// value. 0x835b1548 never indexes slot 0, so it is inert on action 71.
+fn arg(l: &ParamList, i: usize) -> (i32, i32) {
+    match l.get(i) {
+        Some(Value::Arg(group, index)) => (*group, *index),
+        _ => (0, 0),
+    }
+}
+
 fn pair(l: &ParamList, i: usize) -> (f32, f32) {
     match l.get(i) {
         Some(Value::FloatPair(a, b) | Value::TickPair(a, b)) => (*a, *b),
@@ -1192,6 +1206,68 @@ enum Shape {
     Model(i32),
 }
 
+/// Action 71 `FXClusterAppearance_Billboard`, action-71-only slots. The reader `0x835b1548`
+/// indexes the action's param array at `4*slot` and stores the results into the appearance:
+/// `[1]`->`+0x2c` texture, `[2]`->`+0x30`, `[3]`->`+0x18/+0x1c/+0x20` life, `[4]`->`+0x34`,
+/// `[5]`->`+0x38`, `[6]` columns->`+0x90`, `[7]` frames->`+0x94`, `[8]` start frame,
+/// `[9]` frame keys, `[10]/[11]` width/height, `[12]` colour, `[13]` tint,
+/// `[14]/[15]/[16]` roll ranges, `[17]/[18]`, `[19]/[20]`, `[21]/[22]` spin curve/range,
+/// `[23]`->`+0x24`, `[24]`->`+0xfc`, `[25]`->`+0x100`, `[26]`->`+0x104`, `[27]`->`+0x10c`,
+/// `[28]`->`+0x3c`, `[29]/[30]`->technique `+0xe8`, `[31]`->`+0x114` bit 1, `[32]`->`+0x28`
+/// and `[35]`->`+0x108` (read only when the action has more than 35 params). Slots
+/// `0`, `33`, `34` and `36..=43` are never indexed by `0x835b1548`; they are kept so the
+/// audit accounts for the whole 44-slot list and the tests pin the disc values.
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+struct ClusterBillboard {
+    /// Slot 0 `Arg(5,0)`. The appearance reader never indexes slot 0; bank 5 is not one of
+    /// the three banks `0x8311f258` serves, so the reference is null on the disc effects.
+    spawner: (i32, i32),
+    /// Slot 2 `+0x30`: with slot 30 it picks the draw technique at `0x835b25a4`.
+    second_texture: i32,
+    /// Slot 4 `+0x34`: orientationType; the draw switch `0x835b2b34` handles 1..5, and every
+    /// boost effect authors 1 (camera-facing).
+    orientation: i32,
+    /// Slots 14/15: X/Y start-roll ranges. Slot 16 is the Z roll used by `ParticleLook::rotation`.
+    roll_x: (f32, f32),
+    roll_y: (f32, f32),
+    /// Slots 17/18 and 19/20: X/Y spin curves and per-particle ranges. Slots 21/22 are the Z
+    /// spin used by `ParticleLook::spin`/`spin_range`.
+    spin_x: (Curve, (f32, f32)),
+    spin_y: (Curve, (f32, f32)),
+    /// Slot 23 `+0x24`: the update `0x83196a6c` reads it as a track selector.
+    track: i32,
+    /// Slots 24/25/26 `+0xfc`/`+0x100`/`+0x104`: secondary track ages. The update samples a
+    /// track at `[24]` (`0x83196c0c`) and, when slot 30 is `>= 1.0`, at `[25]`
+    /// (`0x83196c64`/`0x83196c78`).
+    track_ages: [i32; 3],
+    /// Slot 27 `+0x10c`.
+    track_time: i32,
+    /// Slot 28 `+0x3c`.
+    flag28: i32,
+    /// Slots 29/30 `+0xe8`/`+0x110`: the technique is 5 when slot 2 is zero and slot 30 is
+    /// `>= 1.0`, else 8 when slot 29 is non-zero, else 4 (`0x835b25a4`..`0x835b25cc`). Slot 30
+    /// is also the `>= 1.0` gate in the draw `0x835b2c38` and the update `0x83196c64`.
+    technique: i32,
+    flag29: i32,
+    fade_threshold: f32,
+    /// Slot 31 `+0x114` bit 1 (`0x835b2598`).
+    flag31: i32,
+    /// Slot 32 `+0x28`.
+    field32: f32,
+    /// Slots 33/34: authored zero and not indexed by the reader.
+    zero: [i32; 2],
+    /// Slot 35 `+0x108`: read only when the action param count is greater than 0x23.
+    scale35: f32,
+    /// Slots 36..=43, the shared action tail. `0x835b1548` does not index them; the values are
+    /// identical on every disc effect with a 44-slot action (tick -1/60, flags 0/0/1,
+    /// tracks (0,1)/(0,0), flags 1/0).
+    tail_tick: f32,
+    tail: [i32; 5],
+    tail_40: Curve,
+    tail_41: Curve,
+}
+
 /// How a cluster's particles look over their age.
 #[derive(Clone, Debug)]
 struct ParticleLook {
@@ -1211,29 +1287,70 @@ struct ParticleLook {
     streak: (f32, f32),
     /// Particles stay in the emitting node's frame instead of the world.
     follow: bool,
+    /// Action 71 extras; `None` for actions 82/108 and the spark fallback.
+    #[allow(dead_code)]
+    cluster: Option<ClusterBillboard>,
 }
 
 fn particle_look(id: i32, l: &ParamList) -> Option<ParticleLook> {
     let p = |i| param(l, i);
     Some(match id {
-        71 => ParticleLook {
-            shape: Shape::Quad {
-                texture: Some(int(l, 1)),
-                blend: blend(int(l, 5)),
-            },
-            life: pair(l, 3),
-            size: [float_curve(p(10)), float_curve(p(11)), Curve::constant(1.0)],
-            scale: 1.0,
-            color: color_curve(p(12)),
-            tint: tint(l, 13),
-            rotation: pair(l, 16),
-            spin: float_curve(p(21)),
-            spin_range: pair(l, 22),
-            frames: Frames::new(int(l, 6), int(l, 7), p(9)),
-            start_frame: pair(l, 8),
-            streak: (0.0, 0.0),
-            follow: false,
-        },
+        71 => {
+            // 0x835b1548 -> 0x835b25a4 selects the draw technique from [2], [29] and [30]:
+            // 5 when [2] == 0 and [30] >= 1.0, else 8 when [29] != 0, else 4.
+            let second_texture = int(l, 2);
+            let flag29 = int(l, 29);
+            let fade_threshold = tick(l, 30);
+            let technique = if second_texture == 0 && fade_threshold >= 1.0 {
+                5
+            } else if flag29 != 0 {
+                8
+            } else {
+                4
+            };
+            ParticleLook {
+                shape: Shape::Quad {
+                    texture: Some(int(l, 1)),
+                    blend: blend(int(l, 5)),
+                },
+                life: pair(l, 3),
+                size: [float_curve(p(10)), float_curve(p(11)), Curve::constant(1.0)],
+                scale: 1.0,
+                color: color_curve(p(12)),
+                tint: tint(l, 13),
+                rotation: pair(l, 16),
+                spin: float_curve(p(21)),
+                spin_range: pair(l, 22),
+                frames: Frames::new(int(l, 6), int(l, 7), p(9)),
+                start_frame: pair(l, 8),
+                streak: (0.0, 0.0),
+                follow: false,
+                cluster: Some(ClusterBillboard {
+                    spawner: arg(l, 0),
+                    second_texture,
+                    orientation: int(l, 4),
+                    roll_x: pair(l, 14),
+                    roll_y: pair(l, 15),
+                    spin_x: (float_curve(p(17)), pair(l, 18)),
+                    spin_y: (float_curve(p(19)), pair(l, 20)),
+                    track: int(l, 23),
+                    track_ages: [int(l, 24), int(l, 25), int(l, 26)],
+                    track_time: int(l, 27),
+                    flag28: int(l, 28),
+                    technique,
+                    flag29,
+                    fade_threshold,
+                    flag31: int(l, 31),
+                    field32: tick(l, 32),
+                    zero: [int(l, 33), int(l, 34)],
+                    scale35: tick(l, 35),
+                    tail_tick: tick(l, 36),
+                    tail: [int(l, 37), int(l, 38), int(l, 39), int(l, 42), int(l, 43)],
+                    tail_40: float_curve(p(40)),
+                    tail_41: float_curve(p(41)),
+                }),
+            }
+        }
         108 => ParticleLook {
             shape: Shape::Model(int(l, 1)),
             life: pair(l, 2),
@@ -1250,6 +1367,7 @@ fn particle_look(id: i32, l: &ParamList) -> Option<ParticleLook> {
             // Slot 21 is 1 on the main-booster flames (f0000300) and 0 on ground-dust models
             // (f0001406). 1 keeps the particle on the emitter.
             follow: int(l, 21) != 0,
+            cluster: None,
         },
         82 => ParticleLook {
             shape: Shape::Quad {
@@ -1268,6 +1386,7 @@ fn particle_look(id: i32, l: &ParamList) -> Option<ParticleLook> {
             start_frame: (0.0, 0.0),
             streak: (POINT_SPRITE_STREAK, POINT_SPRITE_STREAK),
             follow: false,
+            cluster: None,
         },
         _ => return None,
     })
@@ -1800,6 +1919,7 @@ fn sparks(l: &ParamList) -> ClusterDef {
             start_frame: (0.0, 0.0),
             streak: pair(l, 4),
             follow: false,
+            cluster: None,
         },
         motion: ClusterMotion {
             gravity: Curve::constant(1.0),
@@ -5164,6 +5284,154 @@ mod tests {
             lo >= 0.7 - 1e-6 && hi <= 1.3 + 1e-6 && hi - lo > 0.1,
             "[2] range must be sampled per particle: {lo}..{hi}"
         );
+    }
+
+    #[test]
+    fn action_71_cluster_billboard_reads_every_authored_slot() {
+        // 0x83197178 registers action 71 -> factory 0x83196770 -> def reader 0x835b1548.
+        // The reader's first param getter is slot 3 (0x835b15f4), so slot 0 is never
+        // evaluated; the remaining slots sit at 4*slot and are stored into the appearance
+        // (+0x2c texture, +0x18/+0x1c/+0x20 life, +0x28, +0x2c, +0x30, +0x34, +0x38,
+        // +0x3c, +0x90 columns, +0x94 frames, +0xfc/+0x100/+0x104 track ages and
+        // +0x108/+0x10c/+0x110/+0x114). The update 0x831969e0 reads those fields and calls
+        // the render 0x835b2940 at 0x83196d90; 0x835b25a4 selects the +0xe8 technique from
+        // slots 2/29/30 and 0x835b2b34 switches on slot 4 (orientationType 1..5).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        fn roots(eff: &acvd_formats::ffx::Effect) -> Vec<std::sync::Arc<super::NodeDef>> {
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect()
+        }
+        fn find<'a>(
+            ns: &'a [std::sync::Arc<super::NodeDef>],
+            texture: i32,
+        ) -> Option<&'a super::ParticleLook> {
+            for n in ns {
+                if let super::Kind::Cluster(c) = &n.kind {
+                    if matches!(
+                        &c.look.shape,
+                        super::Shape::Quad {
+                            texture: Some(t),
+                            ..
+                        } if *t == texture
+                    ) {
+                        return Some(&c.look);
+                    }
+                }
+                if let Some(l) = find(&n.children, texture) {
+                    return Some(l);
+                }
+                if let super::Kind::Spawner { child, .. } = &n.kind {
+                    if let Some(l) = find(child, texture) {
+                        return Some(l);
+                    }
+                }
+            }
+            None
+        }
+        let cluster = |id: i32, texture: i32| {
+            let eff = load(id);
+            let ns = roots(&eff);
+            find(&ns, texture)
+                .cloned()
+                .unwrap_or_else(|| panic!("f{id:07} must parse an action-71 cluster {texture}"))
+        };
+        let blend_of = |l: &super::ParticleLook| match l.shape {
+            super::Shape::Quad { blend, .. } => blend,
+            super::Shape::Model(_) => super::Blend::Add,
+        };
+
+        // f0000119 booster glow: texture 1037, additive [5]=4, life 2/15 s, 1->1.5->1 m.
+        let f119 = cluster(119, 1037);
+        assert_eq!(blend_of(&f119), super::Blend::Add, "slot 5 = 4 additive");
+        assert!((f119.life.0 - 2.0 / 15.0).abs() < 1e-5, "slot 3");
+        assert!((f119.size[0].at(0.067) - 1.5).abs() < 1e-3, "slot 10");
+        assert!((f119.size[1].at(0.067) - 1.5).abs() < 1e-3, "slot 11");
+        assert_eq!(f119.rotation, (0.0, 0.0), "slot 16 Z roll");
+        assert_eq!(f119.spin_range, (1.0, 1.0), "slot 22");
+        assert_eq!((f119.frames.cols, f119.frames.total), (1, 1));
+        assert_eq!(f119.start_frame, (0.0, 0.0), "slot 8");
+        let c = f119.cluster.as_ref().expect("action-71 extras");
+        assert_eq!(c.spawner, (5, 0), "slot 0 Arg(5,0) is parsed but 0x835b1548 never reads it");
+        assert_eq!(c.second_texture, 0, "slot 2");
+        assert_eq!(c.orientation, 1, "slot 4 camera-facing");
+        assert_eq!(c.roll_x, (0.0, 0.0), "slot 14");
+        assert_eq!(c.roll_y, (0.0, 0.0), "slot 15");
+        assert!(c.spin_x.0.at(0.0).abs() < 1e-6, "slot 17");
+        assert_eq!(c.spin_x.1, (1.0, 1.0), "slot 18");
+        assert!(c.spin_y.0.at(0.0).abs() < 1e-6, "slot 19");
+        assert_eq!(c.spin_y.1, (1.0, 1.0), "slot 20");
+        assert_eq!(c.track, 1, "slot 23");
+        assert_eq!(c.track_ages, [-1, 0, -1], "slots 24/25/26");
+        assert_eq!(c.track_time, 0, "slot 27");
+        assert_eq!(c.flag28, 0, "slot 28");
+        assert_eq!((c.flag29, c.technique), (1, 8), "slots 29/30 -> 0xe8");
+        assert_eq!(c.fade_threshold, -1.0, "slot 30");
+        assert_eq!(c.flag31, 0, "slot 31");
+        assert_eq!(c.field32, 0.0, "slot 32");
+        assert_eq!(c.zero, [0, 0], "slots 33/34");
+        assert_eq!(c.scale35, 0.0, "slot 35");
+        assert!((c.tail_tick + 1.0 / 60.0).abs() < 1e-6, "slot 36");
+        assert_eq!(c.tail, [0, 0, 1, 1, 0], "slots 37/38/39/42/43");
+        assert!((c.tail_40.at(0.0) - 1.0).abs() < 1e-6, "slot 40");
+        assert!(c.tail_41.at(0.0).abs() < 1e-6, "slot 41");
+
+        // f0000131 smoke: texture 1203, alpha [5]=2, life 3 s, 7.5/5 m at 1/3 s,
+        // slot 16 (0, 2pi) roll, slot 21 (0, 0) spin keys, slot 22 (-1, 1) range.
+        let f131 = cluster(131, 1203);
+        assert_eq!(blend_of(&f131), super::Blend::Alpha, "slot 5 = 2 alpha");
+        assert!((f131.life.0 - 3.0).abs() < 1e-6, "slot 3");
+        assert!((f131.size[0].at(0.333) - 7.5).abs() < 1e-3, "slot 10");
+        assert!((f131.size[1].at(0.333) - 5.0).abs() < 1e-3, "slot 11");
+        assert!((f131.rotation.1 - 6.28).abs() < 1e-3, "slot 16");
+        assert!(f131.spin.at(0.333).abs() < 1e-6, "slot 21");
+        assert_eq!(f131.spin_range, (-1.0, 1.0), "slot 22");
+        let c = f131.cluster.as_ref().expect("action-71 extras");
+        assert_eq!(c.track, 0, "slot 23");
+        assert_eq!(c.track_ages, [15, 15, -1], "slots 24/25/26");
+        assert_eq!(c.track_time, 0, "slot 27");
+        assert_eq!(c.flag28, 1, "slot 28");
+        assert_eq!(c.technique, 8, "slot 29 = 1, slot 30 = 0.4");
+        assert!((c.fade_threshold - 0.4).abs() < 1e-6, "slot 30");
+
+        // f0000300 smoke (the load-bundle entry the game opens) keeps the 15/15 track ages,
+        // 1->2->1->0 m over its 1 s life, and selects technique 8 from slot 30 = 0.4.
+        let f300 = cluster(300, 1203);
+        assert!((f300.life.0 - 1.0).abs() < 1e-6, "slot 3");
+        assert!((f300.size[0].at(0.333) - 2.0).abs() < 1e-3, "slot 10");
+        let c = f300.cluster.as_ref().expect("action-71 extras");
+        assert_eq!(c.track_ages, [15, 15, -1], "slots 24/25/26");
+        assert_eq!(c.track_time, 0, "slot 27");
+        assert_eq!(c.flag28, 1, "slot 28");
+        assert_eq!(c.technique, 8, "slot 29 = 1, slot 30 = 0.4");
+        assert!((c.fade_threshold - 0.4).abs() < 1e-6, "slot 30");
+
+        // f0000766 high-boost shockwave: texture 1037 reaches 125 m at 1/6 s.
+        let f766 = cluster(766, 1037);
+        assert_eq!(blend_of(&f766), super::Blend::Add);
+        assert!((f766.life.0 - 2.0 / 15.0).abs() < 1e-5, "slot 3");
+        assert!((f766.size[0].at(0.167) - 125.0).abs() < 0.1, "slot 10");
+        assert!((f766.size[1].at(0.167) - 125.0).abs() < 0.1, "slot 11");
+        assert_eq!(f766.cluster.as_ref().unwrap().technique, 8);
     }
 
     #[test]

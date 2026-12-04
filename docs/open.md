@@ -783,9 +783,13 @@ in order:
   `private/xenia/en_drain{,2}.jsonl` confirmed HUD status EN
   `+0x10`/`+0x14` = `58630/58630`). **Param enums**:
   TDF reader.
-- **Effects leftovers** (FFX player done, see Done): every slot meaning in
-  `sheets/ffx_actions.csv` is inferred from the effect files. The 360 action-id to class map
-  is still missing. Class names (`FXClusterEmitter_Cone`, `FXClusterAppearance_Model`,
+- **Effects leftovers** (FFX player done, see Done): class-traced slot meanings are recorded in
+  `sheets/ffx_actions.csv`; the rest are inferred from the effect files. Action 71
+  (`FXClusterAppearance_Billboard`, `0x835b1548`/`0x831969e0`/`0x835b2940`) is fully wired
+  with all 44 slots, the `[2]/[29]/[30]` technique formula and the `Arg(5,0)` bank rule
+  (`0x8311f258` serves banks 1/2/3 only); its 10 effects still block on action 28, the next
+  `--next ac_boost` ticket. The 360 action-id to class map is still missing.
+  Class names (`FXClusterEmitter_Cone`, `FXClusterAppearance_Model`,
   `Sfx_PointSprite` ...) are in the executable, each source-path string followed by its
   vtable (near 0x82172a40 and 0x82230e80); `FXBasicActionHandler` is referenced at 0x83121988
   and 0x83121c10. Open questions:

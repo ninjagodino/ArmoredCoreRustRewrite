@@ -52,7 +52,7 @@ INT_RE = re.compile(r"-?\d+")
 ARM_RE = re.compile(r"^[ \t]*(\d+(?:[ \t]*\|[ \t]*\d+)*)[ \t]*=>[ \t]*", re.M)
 SOME_ARM_RE = re.compile(r"^[ \t]*Some\(\((\d+),[ \t]*l\)\)[ \t]*=>[ \t]*", re.M)
 SLOT_PATTERNS = (
-    re.compile(r"\b(?:param|int|tick|pair|tint|float_curve|color_curve)\(\s*(?:l|m)\s*,\s*(\d+)"),
+    re.compile(r"\b(?:param|int|tick|pair|tint|float_curve|color_curve|arg)\(\s*(?:l|m)\s*,\s*(\d+)"),
     re.compile(r"\bp\(\s*(?:l\s*,\s*)?(\d+)\s*\)"),
 )
 
@@ -143,6 +143,8 @@ class HandlerSurface:
     sparks: set = field(default_factory=set)
     node_templates: set = field(default_factory=set)
     caveats: dict = field(default_factory=dict)
+    # Action id -> slots read through `sfx.rs::arg` (an FFX argument reference resolver).
+    arg_reads: dict = field(default_factory=dict)
 
     def handler(self, kind, aid):
         if kind == "look":
@@ -644,6 +646,20 @@ def _parse_numeric_arms(body, arm_re=ARM_RE):
         yield ids, chunk
 
 
+ARG_RE = re.compile(r"\barg\(\s*(?:l|m)\s*,\s*(\d+)")
+
+
+def _arm_args(chunk):
+    return {int(x) for x in ARG_RE.findall(chunk)}
+
+
+def _merge_arg_reads(surf, ids, chunk):
+    slots = _arm_args(chunk)
+    if slots:
+        for aid in ids:
+            surf.arg_reads[aid] = surf.arg_reads.get(aid, set()) | slots
+
+
 def _arm_slots(chunk):
     slots = set()
     for pat in SLOT_PATTERNS:
@@ -669,7 +685,7 @@ def default_surface():
               24: {0, 2},
               43: {3, 4, 6, 7, 9, 10, 13, 14, 16},
               40: {0, 6, 7, 9, 10, 12, 15, 16}},
-        particle_look={71: {1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 21, 22},
+        particle_look={71: set(range(44)),
                        108: {1, 2, 3, 4, 5, 6, 7, 12, 13, 16, 17, 18, 19, 20, 21},
                        82: {1, 2, 3, 4, 9}},
         xf={35: {0, 1, 2, 3, 4, 5}, 36: set(range(12))},
@@ -681,6 +697,7 @@ def default_surface():
         gravity={55: {0, 1, 2}},
         sparks={10003},
         node_templates={2101, 2102, 2117, 2118, 2020, 2024, 2031, 2035, 2023, 2032, 2034},
+        arg_reads={71: {0}},
     )
 
 
@@ -693,6 +710,7 @@ def parse_sfx_surface(text):
         for ids, chunk in _parse_numeric_arms(body):
             for aid in ids:
                 look[aid] = _arm_slots(chunk)
+                _merge_arg_reads(surf, ids, chunk)
                 if _caveat(chunk):
                     surf.caveats.setdefault(aid, []).append("sfx.rs look caveat")
     if look:
@@ -704,6 +722,7 @@ def parse_sfx_surface(text):
         for ids, chunk in _parse_numeric_arms(body):
             for aid in ids:
                 plook[aid] = _arm_slots(chunk)
+                _merge_arg_reads(surf, ids, chunk)
                 if _caveat(chunk):
                     surf.caveats.setdefault(aid, []).append("sfx.rs particle_look caveat")
     if plook:
@@ -717,6 +736,7 @@ def parse_sfx_surface(text):
             for ids, chunk in _parse_numeric_arms(read, SOME_ARM_RE):
                 for aid in ids:
                     parsed[aid] = _arm_slots(chunk)
+                    _merge_arg_reads(surf, ids, chunk)
                     if _caveat(chunk):
                         surf.caveats.setdefault(aid, []).append(f"sfx.rs {typ} caveat")
         if parsed:
@@ -728,6 +748,7 @@ def parse_sfx_surface(text):
         for ids, chunk in _parse_numeric_arms(body, SOME_ARM_RE):
             for aid in ids:
                 parsed[aid] = _arm_slots(chunk)
+                _merge_arg_reads(surf, ids, chunk)
                 if _caveat(chunk):
                     surf.caveats.setdefault(aid, []).append("sfx.rs gravity caveat")
         if parsed:
@@ -1175,8 +1196,11 @@ class Walker:
         ignored = _active_slots(action, read)
         if ignored:
             reasons.append(f"{kind} handler ignores non-zero slot(s) {ignored}")
-        if any_has_arg(action.params):
-            reasons.append("action contains unresolved Arg() spawner reference")
+        resolved_args = self.surface.arg_reads.get(action.id, set())
+        unresolved_args = [i for i in _arg_slots(action.params) if i not in resolved_args]
+        if unresolved_args:
+            reasons.append(
+                f"action contains unresolved Arg() spawner reference at slot(s) {unresolved_args}")
         if reasons:
             self.c.add(effect, action, "PARTIAL", reasons, path, kind)
         else:
@@ -1234,6 +1258,23 @@ def any_has_arg(pl):
         if is_node(p) and any_has_arg(p.value[1]):
             return True
     return False
+
+
+def _arg_slots(pl):
+    """Top-level slot indices holding an `Arg()` reference.
+
+    Only an `sfx.rs::arg(l, slot)` read resolves the reference; the 360 banks are documented
+    on `sfx.rs::arg`.
+    """
+    slots = []
+    for i, p in enumerate(pl.params):
+        if isinstance(p.value, tuple):
+            if p.value and p.value[0] == "Arg":
+                slots.append(i)
+            elif p.value and p.value[0] in ("scaled", "scaledc") and any_has_arg(
+                    ParamList(0, [p.value[1]])):
+                slots.append(i)
+    return slots
 
 
 # ---------------------------------------------------------------------------------------------

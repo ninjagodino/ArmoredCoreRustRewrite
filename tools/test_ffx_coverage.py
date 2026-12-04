@@ -137,6 +137,12 @@ fn look(id: i32, l: &ParamList) -> Option<Look> {
         _ => return None,
     })
 }
+fn particle_look(id: i32, l: &ParamList) -> Option<ParticleLook> {
+    Some(match id {
+        71 => ParticleLook { spawner: arg(l, 0), texture: int(l, 1) },
+        _ => return None,
+    })
+}
 impl Xf {
     fn read(a: Option<(i32, &ParamList)>) -> Self {
         match a {
@@ -167,6 +173,8 @@ fn node(id: i32, l: &ParamList) -> Option<NodeDef> {
         self.assertEqual(surf.xf[36], {3})
         self.assertEqual(surf.motion[34], {0, 1, 2, 3, 4, 5})
         self.assertTrue({2101, 2102}.issubset(surf.node_templates))
+        self.assertEqual(surf.arg_reads[71], {0})
+        self.assertTrue({0, 1}.issubset(surf.particle_look[71]))
 
     def test_status_and_next(self):
         effects = [fc.Effect(119, fc.ParamList(), fc.ParamList(), [], []),
