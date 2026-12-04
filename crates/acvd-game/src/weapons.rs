@@ -25,7 +25,9 @@
 //! (collision triangles keep no material). The shot sound is the `acweaponsoundparam` row with
 //! that same `hit_id` (`w%08d`); a missing row plays cue 299, and a shoot id ≤ 0 is silent.
 
-use acvd_data::generated::ac_unit::{AcAssemblyDesignSt, PARAM_ACMOTION_BIN};
+use acvd_data::generated::ac_unit::{
+    AcAssemblyDesignSt, PARAM_ACMOTION_BIN, PARAM_ARMWEAPONAIMINFO_BIN,
+};
 use acvd_data::generated::bullet::{
     BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN, BULLET_BULLETENERGY_BIN,
     BULLET_BULLETEXPLOSION_BIN, BULLET_BULLETMISSILE_BIN, BULLET_BULLETRIGID_BIN,
@@ -829,6 +831,12 @@ pub struct Gun {
     pub stance: bool,
     /// Sniper rifle (`weapon_kind` 5): shots kick with `sniper_$(LR)` instead of `gun_$(LR)`.
     pub sniper: bool,
+    /// Category-10 record byte +0x115: 1 `武器小`, 2 `武器中`, 3 `武器大`. This is the
+    /// `ARM_AIM_COLLATE.WeaponSize` key (`0x823313b0` compares row +1).
+    pub weapon_size: u8,
+    /// `ARM_AIM_COLLATE` match for this gun (`0x823313b0`); its `AimDataID` (+0x20) is the
+    /// `param/armweaponaiminfo.bin` row id (`0x82331708`). 0 when no row matches.
+    pub aim_data_id: u16,
     /// Ready-position zoom vertical FOV in degrees (`cat-10 +0x168`, `0x8247b550` -> `0x8285e418`).
     pub snipe_fov: f32,
     /// Ready-position aim turn speed multiplier (`cat-10 +0x16c`, `0x82478e00` -> `0x8287b658`).
@@ -1173,6 +1181,9 @@ struct ArmAim {
     limit: f32,
     /// The hand weapon is a sniper rifle, so the `sniper_$(LR)` bone carries the turn.
     sniper: bool,
+    /// `ARM_AIM_COLLATE` `AimDataID` for the gun in this hand (`0x823313b0`), naming the
+    /// `armweaponaiminfo` pose row (`0x82331708`). 0 when the design has no collate row.
+    aim_data_id: u16,
     hold: f32,
     weight: f32,
     frame: Option<AimFrame>,
@@ -1887,6 +1898,15 @@ impl Armament {
             .chain(std::iter::once(&mut shoulder))
         {
             g.apply_reload_stability(&ctrl);
+        }
+        let legs_motion_id = part_field(design.legs as i64, 3, "legs_motion_id") as u8;
+        for g in hands.iter_mut().chain(std::iter::once(&mut weapon_arm_gun)) {
+            g.aim_data_id = simw::arm_aim_data_id(
+                legs_motion_id,
+                simw::arm_aim_stance(g.sniper, g.stance),
+                g.weapon_size,
+            )
+            .unwrap_or(0);
         }
         Self {
             hands,
@@ -3276,6 +3296,7 @@ pub fn fire(
             }
             let arm = &mut anims.aim[i];
             arm.sniper = gun.sniper;
+            arm.aim_data_id = gun.aim_data_id;
             arm.step(want[i] && gun.kind != Kind::Skip && !gun.stance, frames);
             arm.frame = arm
                 .shoulder
@@ -5050,6 +5071,8 @@ pub(crate) fn silent() -> Gun {
         hit_se: HitSe::default(),
         stance: false,
         sniper: false,
+        weapon_size: 0,
+        aim_data_id: 0,
         snipe_fov: 0.0,
         snipe_turn_scale: 1.0,
         reload_stab_factor: 1.0,
@@ -5173,6 +5196,8 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
         hit_se,
         stance: category == 10 && part_field(id, 10, "ready_position") != 0.0,
         sniper: category == 10 && part_field(id, 10, "weapon_kind") == 5.0,
+        weapon_size: part_field(id, category, "weapon_size") as u8,
+        aim_data_id: 0,
         snipe_fov: if category == 10 {
             part_field(id, 10, "snipe_fov")
         } else {
@@ -5316,6 +5341,8 @@ fn enemy_gun_from_record(data: &[u8]) -> Gun {
         hit_se,
         stance: false,
         sniper: false,
+        weapon_size: 0,
+        aim_data_id: 0,
         snipe_fov: 0.0,
         snipe_turn_scale: 1.0,
         reload_stab_factor: 1.0,
@@ -7050,10 +7077,14 @@ pub(crate) fn probe_shot(
     };
     let path = &shot.path;
     let side = |a: &ArmAim| {
+        let ctrl = find(PARAM_ARMWEAPONAIMINFO_BIN, u32::from(a.aim_data_id))
+            .map_or("", |row| row.data.equip_joint_ctrl_name);
         format!(
-            "shoulder={} sniper={} hold={:.0} weight={:.2} frame={} limit={:.0} turn={:.1} err={:.1} aim_y={:.2}",
+            "shoulder={} sniper={} aim_data={} ctrl={} hold={:.0} weight={:.2} frame={} limit={:.0} turn={:.1} err={:.1} aim_y={:.2}",
             a.shoulder.is_some() as u8,
             a.sniper as u8,
+            a.aim_data_id,
+            ctrl,
             a.hold,
             a.weight,
             a.frame.is_some() as u8,
@@ -7779,6 +7810,7 @@ mod tests {
             shoulder: Some(Entity::PLACEHOLDER),
             limit: 85.0,
             sniper: true,
+            aim_data_id: 300,
             hold: AIM_HOLD,
             weight: 1.0,
             frame: Some(AimFrame {
@@ -8436,6 +8468,29 @@ mod tests {
             .is_some());
         let eburst = em.build_split_burst(Vec3::ZERO, Some(Vec3::new(0.0, 0.0, -100.0)), esplit);
         assert_eq!(eburst.children.len(), 4);
+    }
+
+    #[test]
+    fn armament_resolves_arm_aim_data_from_the_collate() {
+        let get = |id: u32| {
+            acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES
+                .iter()
+                .flat_map(|(_, r)| r.iter())
+                .find(|r| r.id == id)
+                .unwrap()
+                .data
+        };
+        // 6009 hand weapons: the collate keys (legs motion, stance, weapon size) and returns
+        // AimDataID 300; `0x82331708` then reads the `armweaponaiminfo` row for the pose.
+        let a6009 = Armament::from_design(&get(6009));
+        assert!(a6009.hands[0].weapon_size > 0);
+        assert_eq!(a6009.hands[0].aim_data_id, 300);
+        assert_eq!(a6009.weapon_arm_gun.weapon_size, 3);
+        assert_eq!(a6009.weapon_arm_gun.aim_data_id, 300);
+        assert_eq!(
+            find(PARAM_ARMWEAPONAIMINFO_BIN, 300).map(|r| r.data.equip_joint_ctrl_name),
+            Some("gun_$(LR)")
+        );
     }
 
     #[test]

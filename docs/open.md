@@ -35,8 +35,7 @@ behavior +0x150, model +0x290 and logic +0x3c0 in the spawn record (the normal g
 request; `0x8294eae8` -> `0x82992428` executes it). Wired as `acvd-sim::weapons::LaunchEnemySpec`/`LaunchEnemySpawn` 
 (`spawn_name` = `<model>_Gene`, `model_asset`/`anim_binder` matching the `model_ene:\%s\%s` builder `0x82b4dc80`, 
 `logic_script` = `script/enemy/<logic>.lc`, empty logic = default) + `launch_enemy_spec_from_bullet`; every 
-BehaviorName is validated against `EnemyCommonSt.behavior_name`. 3 sim tests. `weapons/bullets` is now 14 
-unwired (216 wired, 28 deferred, 8 dead); next `--next` is `ArmAimCollate` (2).
+BehaviorName is validated against `EnemyCommonSt.behavior_name`. 3 sim tests. Batch 20 closed `ArmAimCollate` (2): `param/armaimcollate.bin` rows are keyed by `LegsMotionID` +0x00, `WeaponSize` +0x01 and `CoreMotionID` +0x22; `0x823313b0` scans the ParamFile id 0x0e rows and returns `AimDataID` (+0x20, `lhz` at `0x8233146c`, -1 at `0x82331460`), then `0x82331708` fetches the `param/armweaponaiminfo.bin` row (ParamFile id 0x0d) for the pose. `WeaponSize` is the category-10 record byte +0x115 (1 handguns/blades/pulse guns, 2 rifles/snipers, 3 cannons and the 9xxx weapon-arm built-ins); `CoreMotionID` groups the rows `[ATK]`/`[DEF]`/`[SNP]` and is keyed from the gun's sniper/ready-position state. Wired as `acvd-sim::weapons::arm_aim_data_id`/`arm_aim_stance` + `Gun.weapon_size`/`aim_data_id`, resolved per design in both `Armament::from_design`s and carried on `ArmAim` (`SHOT aim` prints aim_data/ctrl). 3 sim + 1 game tests. `weapons/bullets` is now 12 unwired (218 wired, 28 deferred, 8 dead); next `--next` is `BulletDecoySt` (2).
 
 Rough priority order; reorder freely.
 

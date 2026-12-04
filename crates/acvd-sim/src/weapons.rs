@@ -10,7 +10,7 @@
 //! `acvd-game` keeps its richer single-player presentation path; the server, the client
 //! predictor, and the network visual projectiles all step the pieces here.
 
-use acvd_data::generated::ac_unit::AcAssemblyDesignSt;
+use acvd_data::generated::ac_unit::{AcAssemblyDesignSt, PARAM_ARMAIMCOLLATE_BIN};
 use acvd_data::generated::ai::AiacWeaponChipParameter;
 use acvd_data::generated::bullet::{
     BulletGlueSt, BulletLaunchEnemySt, BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN,
@@ -1682,6 +1682,40 @@ pub fn advance_weapon_arm_clock(
     stepped
 }
 
+/// `ARM_AIM_COLLATE.CoreMotionID` (+0x22) stance axis: the 72 rows of
+/// `param/armaimcollate.bin` are named `[ATK]`, `[DEF]` and `[SNP]` in blocks of 24.
+pub const ARM_AIM_STANCE_ATTACK: u8 = 1;
+pub const ARM_AIM_STANCE_DEFENSE: u8 = 2;
+pub const ARM_AIM_STANCE_SNIPE: u8 = 3;
+
+/// The 360 arm-weapon aim lookup `0x823313b0`: scans `param/armaimcollate.bin` for the row
+/// whose `LegsMotionID` (+0), `WeaponSize` (+1) and `CoreMotionID` (+0x22) equal the
+/// arguments and returns its `AimDataID` (+0x20, `lhz r3, 0x20(r11)` at `0x8233146c`).
+/// A miss returns the `-1` result of `0x82331460`, so this returns `None`.
+pub fn arm_aim_data_id(legs_motion_id: u8, core_motion_id: u8, weapon_size: u8) -> Option<u16> {
+    PARAM_ARMAIMCOLLATE_BIN
+        .iter()
+        .find(|row| {
+            row.data.legs_motion_id == legs_motion_id
+                && row.data.weapon_size == weapon_size
+                && row.data.core_motion_id == core_motion_id
+        })
+        .map(|row| row.data.aim_data_id)
+}
+
+/// `ARM_AIM_COLLATE.CoreMotionID` for a weapon's live stance. Sniper rifles aim in `[SNP]`,
+/// ready-position weapons hold `[DEF]`, and everything else uses `[ATK]` (the row-name
+/// groups of `param/armaimcollate.bin`).
+pub fn arm_aim_stance(sniper: bool, ready: bool) -> u8 {
+    if sniper {
+        ARM_AIM_STANCE_SNIPE
+    } else if ready {
+        ARM_AIM_STANCE_DEFENSE
+    } else {
+        ARM_AIM_STANCE_ATTACK
+    }
+}
+
 /// One equipped weapon's deterministic state.
 #[derive(Clone, Copy, Debug)]
 pub struct Gun {
@@ -1729,6 +1763,12 @@ pub struct Gun {
     pub hit_se: HitSe,
     pub stance: bool,
     pub sniper: bool,
+    /// Category-10 record byte +0x115: 1 `武器小`, 2 `武器中`, 3 `武器大`, the
+    /// `ARM_AIM_COLLATE.WeaponSize` key (360 `0x823313b0` compares it at row +1).
+    pub weapon_size: u8,
+    /// `ARM_AIM_COLLATE` match for this gun (360 `0x823313b0`); its `AimDataID` names the
+    /// `param/armweaponaiminfo.bin` pose row (`0x82331708`). 0 when no row matches.
+    pub aim_data_id: u16,
     pub fire_mode: FireMode,
     pub charge_time: f32,
     pub charge_ticks: f32,
@@ -1741,6 +1781,16 @@ pub struct Gun {
 impl Gun {
     pub fn is_silent(&self) -> bool {
         self.kind == Kind::Skip
+    }
+
+    /// `ARM_AIM_COLLATE.CoreMotionID` key for this gun's live stance.
+    pub fn aim_stance(&self) -> u8 {
+        arm_aim_stance(self.sniper, self.stance)
+    }
+
+    /// `AimDataID` of the `(legs motion, stance, weapon size)` row (360 `0x823313b0`).
+    pub fn aim_data_id_for(&self, legs_motion_id: u8) -> Option<u16> {
+        arm_aim_data_id(legs_motion_id, self.aim_stance(), self.weapon_size)
     }
 
     /// High-velocity rounds are validated against rewound hit spheres instead of forward sim.
@@ -1968,6 +2018,10 @@ impl Armament {
             .chain(std::iter::once(&mut shoulder))
         {
             g.apply_reload_stability(&ctrl);
+        }
+        let legs_motion_id = part_field(design.legs as i64, 3, "legs_motion_id") as u8;
+        for g in hands.iter_mut().chain(std::iter::once(&mut weapon_arm_gun)) {
+            g.aim_data_id = g.aim_data_id_for(legs_motion_id).unwrap_or(0);
         }
         Self {
             hands,
@@ -3227,6 +3281,8 @@ fn silent() -> Gun {
         hit_se: HitSe::default(),
         stance: false,
         sniper: false,
+        weapon_size: 0,
+        aim_data_id: 0,
         fire_mode: FireMode::Auto,
         charge_time: 0.0,
         charge_ticks: 0.0,
@@ -3346,6 +3402,8 @@ fn gun_from_category(id: i64, category: u8, arms_mount: u8) -> Gun {
         hit_se,
         stance: category == 10 && part_field(id, 10, "ready_position") != 0.0,
         sniper: category == 10 && part_field(id, 10, "weapon_kind") == 5.0,
+        weapon_size: part_field(id, category, "weapon_size") as u8,
+        aim_data_id: 0,
         fire_mode,
         charge_time,
         charge_ticks: 0.0,
@@ -3679,6 +3737,51 @@ mod tests {
         assert_eq!(gun.fly_loop, row.fly_loop);
         assert_eq!(gun.after_accel_follow, row.after_accel_follow);
         assert_eq!(gun.se_range_type, row.se_range_type);
+    }
+
+    #[test]
+    fn arm_aim_collate_matches_the_360_key_columns() {
+        // `0x823313b0` compares LegsMotionID (+0x00), WeaponSize (+0x01) and CoreMotionID
+        // (+0x22), then returns AimDataID (`lhz` +0x20 at `0x8233146c`). Rows 1/25/49 are
+        // the `[ATK]`/`[DEF]`/`[SNP]` 中２ 武器小 entries, all aim data 300.
+        assert_eq!(arm_aim_data_id(10, ARM_AIM_STANCE_ATTACK, 1), Some(300));
+        assert_eq!(arm_aim_data_id(10, ARM_AIM_STANCE_DEFENSE, 1), Some(300));
+        assert_eq!(arm_aim_data_id(10, ARM_AIM_STANCE_SNIPE, 1), Some(300));
+        assert_eq!(arm_aim_data_id(10, ARM_AIM_STANCE_ATTACK, 2), Some(300));
+        assert_eq!(arm_aim_data_id(10, ARM_AIM_STANCE_ATTACK, 3), Some(300));
+        // The 360 returns -1 (`0x82331460`) when no row matches.
+        assert_eq!(arm_aim_data_id(99, ARM_AIM_STANCE_ATTACK, 1), None);
+        assert_eq!(arm_aim_data_id(10, 0, 1), None);
+        assert_eq!(arm_aim_data_id(10, ARM_AIM_STANCE_ATTACK, 0), None);
+        assert_eq!(PARAM_ARMAIMCOLLATE_BIN.len(), 72);
+    }
+
+    #[test]
+    fn weapon_size_is_the_category_10_0x115_class() {
+        // The size class the collate keys on (`param/acvparts.bin` +0x115): handguns are
+        // small, rifles/sniper rifles medium, cannons and weapon-arm built-ins large.
+        assert_eq!(gun(421).weapon_size, 1);
+        assert_eq!(gun(6010).weapon_size, 1);
+        assert_eq!(gun(1610).weapon_size, 2);
+        assert_eq!(gun(2410).weapon_size, 2);
+        assert_eq!(gun(9110).weapon_size, 3);
+        assert_eq!(gun(1210).weapon_size, 3);
+        assert_eq!(gun(2010).weapon_size, 3);
+        assert_eq!(gun(9210).weapon_size, 3);
+    }
+
+    #[test]
+    fn armament_resolves_aim_data_from_legs_stance_and_size() {
+        let design = acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 6001)
+            .expect("design 6001")
+            .data;
+        let arm = Armament::from_design(&design);
+        assert_eq!(arm.weapon_arm_gun.weapon_size, 3);
+        assert_eq!(arm.weapon_arm_gun.aim_data_id, 300);
+        assert_eq!(arm.hands[0].aim_data_id, 0, "silent hand has no aim row");
     }
 
     fn enemy_spec(id: u32) -> EnemyWeaponSpec {

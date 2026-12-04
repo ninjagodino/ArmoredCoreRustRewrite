@@ -207,3 +207,4 @@ category,offset,type,name,evidence
 2,64,f32,emblem_ortho,"360 0x82b4f150 calls 0x82475890(arms, 11) (f32 at record+0x40): Left Arm shoulder emblem ortho projection width/height in meters (entry+0x1c, 0x82495dc0 -> 0x82d4f620; typically 1.7)"
 2,279,u8,emblem_scale_x,"360 0x82b4f150 calls 0x824758e0(arms, 3) (u8 at record+0x117): Left Arm shoulder emblem UV scale X ((v + 1) / 256.0 via 0x82495928)"
 2,280,u8,emblem_scale_y,"360 0x82b4f150 calls 0x824758e0(arms, 4) (u8 at record+0x118): Left Arm shoulder emblem UV scale Y ((v + 1) / 256.0 via 0x82495928)"
+10,277,u8,weapon_size,"param/acvparts.bin record+0x115 is 1 on handguns, blades and pulse guns, 2 on rifles, machine guns and sniper rifles, 3 on autocannons, cannons and every 9xxx built-in weapon-arm row (9020 blade, 9110-9140 sniper cannon, 9210-9230 handgun); the param/armaimcollate.bin rows (0x823313b0 compares WeaponSize at +1) are named 武器小/中/大 for these classes"
