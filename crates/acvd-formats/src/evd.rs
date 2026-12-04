@@ -89,6 +89,14 @@ pub struct EvdLabel {
     pub flags: u32,
 }
 
+/// A raw operation word. Phase 0 does not decode the opcode encoding; this type keeps the words
+/// (and their file offsets) so later phases can classify them without re-reading the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvdOp {
+    pub offset: usize,
+    pub word: u32,
+}
+
 /// A printable ASCII string and its byte offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvdString {
@@ -128,6 +136,24 @@ impl EvdProgram {
             .iter()
             .copied()
             .filter(|v| *v > 100_000)
+            .collect()
+    }
+
+    /// Reads `len` raw big-endian words starting at `offset` (for later opcode classification).
+    pub fn raw_words(&self, offset: usize, len: usize) -> Result<Vec<EvdOp>> {
+        ensure!(offset % 4 == 0, "EVD word offset {offset:#x} is not aligned");
+        ensure!(
+            offset + len * 4 <= self.data.len(),
+            "EVD word range {offset:#x}+{len} is out of bounds"
+        );
+        (0..len)
+            .map(|i| {
+                let at = offset + i * 4;
+                Ok(EvdOp {
+                    offset: at,
+                    word: u32_at(&self.data, at)?,
+                })
+            })
             .collect()
     }
 }
@@ -291,6 +317,11 @@ mod tests {
         for id in 101001..=101011 {
             assert!(ids.contains(&id), "missing entity id {id}: {ids:?}");
         }
+        let words = evd
+            .raw_words(0x834, evd.header.constant_size() as usize / 4)
+            .unwrap();
+        assert_eq!(words[0].offset, 0x834);
+        assert!(words.iter().any(|op| op.word == 101001));
     }
 
     #[test]
