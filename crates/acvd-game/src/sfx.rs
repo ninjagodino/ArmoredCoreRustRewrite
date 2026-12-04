@@ -848,6 +848,53 @@ impl Frames {
     }
 }
 
+/// Action-59 slots that `0x835b8840` reads and stores but that the camera-facing path of
+/// `0x835b9768` does not evaluate for these effects. They are kept so the audit sees every
+/// authored slot and the tests can pin the traced values; the draw only consumes the fields
+/// on [`Look::Billboard`].
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+struct BillboardExtra {
+    /// Slot 12 `def+0x24`: second texture id. The clone `0x8319a200` at `0x8319a2b4` picks
+    /// technique 3/5 (alpha/add with a second sampler) when this is non-zero.
+    second_texture: i32,
+    /// Slot 13 `def+0xa0`: forwarded by the node update `0x83199db8` at `0x8319a010`.
+    material_arg0: i32,
+    /// Slot 14 `def+0xa4`: forwarded by `0x83199ec0`/`0x8319a068`.
+    material_arg1: i32,
+    /// Slot 16 `def+0x50`: evaluated at `0x835b99a8` and consumed by the frame/UV path at
+    /// `0x835ba378` (the boost effects author a single zero key).
+    uv_curve: Curve,
+    /// Slot 17 `def+0x18`.
+    anchor: f32,
+    /// Slot 20 `def+0x60`: only accepted as an int-key track (`0x835b8a5c`, kind 3); the
+    /// boost effects author a pair and `0x835b8b5c` substitutes the empty default.
+    frame_range: (i32, i32),
+    /// Slot 23 `def+0x48`: pair track (boost effects author `(1,1)`).
+    uv_scale: (f32, f32),
+    /// Slot 24 `def+0xb0`: the draw branches on `fade < 0` at `0x835b9f0c`; the boost effects
+    /// author -1 (simple quad path).
+    fade: f32,
+    /// Slot 29 `def+0xb4` bit 1: the draw takes the multi-texture corner path at `0x835ba54c`.
+    flag29: i32,
+    /// Slots 25/26 `def+0x70`/`0x78`: only accepted as kind-6 int tracks (`0x835b8c04`,
+    /// `0x835b8c68`); the boost effects author float keys and the default track is used.
+    loop_a: Curve,
+    loop_b: Curve,
+    /// Slot 27 `def+0xa8`.
+    depth: f32,
+    /// Slot 28 tick and slots 31/32/34. `0x835b8840` never indexes offsets `0x70`/`0x7c`/
+    /// `0x80`/`0x88`; the cluster-billboard reader `0x835b1548` (action 71) does.
+    tick: f32,
+    flag31: i32,
+    curve32: Curve,
+    flag34: i32,
+    /// Slots 18/19/30/33/35/36/37: never indexed by `0x835b8840` (the action-71 reader
+    /// `0x835b1548` reads 18/19/30/31/32/35); parsed so the audit accounts for every
+    /// authored slot in the shared 38-slot FFX param list.
+    tail: [i32; 7],
+}
+
 /// What a static node draws.
 #[derive(Clone, Debug)]
 enum Look {
@@ -856,10 +903,30 @@ enum Look {
         blend: Blend,
         width: Curve,
         height: Curve,
+        /// Slot 3 `def+0x30`: width multiplier, evaluated next to the particle width in
+        /// `0x835b9768` at `0x835b9950`.
+        width_scale: f32,
+        /// Slot 4 `def+0x38`: height multiplier (`0x835b9970`).
+        height_scale: f32,
+        /// Slot 5 `def+0xb4` bit 0: height takes the width value (`0x835b9954`).
+        uniform: bool,
+        /// Slot 6 `def+0x28`: `orientationType` in the draw `0x835b97b0` (1 = camera-facing;
+        /// 2/3/5 permute the quad corners, 4 uses the particle matrix). The boost effects
+        /// all author 1.
+        #[allow(dead_code)]
+        orientation: i32,
+        /// Slot 7 `def+0x2c`: forwarded by the clone `0x8319a200` (`0x8319a3cc`/`0x8319a3ec`)
+        /// to the render resource manager beside the texture.
+        #[allow(dead_code)]
+        draw_mode: i32,
         color: ColorCurve,
         frames: Frames,
         rotation: (f32, f32),
         spin: Curve,
+        /// Slots 12/13/14/16/17/20/23/24/25/26/27 and the action-71-only tail; see
+        /// [`BillboardExtra`].
+        #[allow(dead_code)]
+        extra: BillboardExtra,
     },
     Model {
         model: i32,
@@ -930,13 +997,57 @@ fn look(id: i32, l: &ParamList) -> Option<Look> {
     Some(match id {
         59 => Look::Billboard {
             texture: int(l, 0),
-            blend: blend(int(l, 7)),
+            // The clone `0x8319a200` selects technique 4/5 when slot 15 is non-zero and
+            // 2/3 when it is zero (`0x8319a320`, `0x8319a38c`); action 71 authors the same
+            // enum as slot 5 (2 = smoke alpha, 4 = flame add), so 4/5 are additive.
+            blend: if int(l, 15) != 0 {
+                Blend::Add
+            } else {
+                Blend::Alpha
+            },
             width: float_curve(p(1)),
             height: float_curve(p(2)),
+            width_scale: tick(l, 3),
+            height_scale: tick(l, 4),
+            uniform: int(l, 5) != 0,
+            orientation: int(l, 6),
+            draw_mode: int(l, 7),
             color: color_curve(p(8)),
             frames: Frames::new(int(l, 9), int(l, 10), p(11)),
             rotation: pair(l, 21),
             spin: float_curve(p(22)),
+            extra: BillboardExtra {
+                second_texture: int(l, 12),
+                material_arg0: int(l, 13),
+                material_arg1: int(l, 14),
+                uv_curve: float_curve(p(16)),
+                anchor: tick(l, 17),
+                frame_range: if param(l, 20).is_some_and(|p| p.kind == 3) {
+                    let (a, b) = pair(l, 20);
+                    (a as i32, b as i32)
+                } else {
+                    (0, 0)
+                },
+                uv_scale: pair(l, 23),
+                fade: tick(l, 24),
+                flag29: int(l, 29),
+                loop_a: float_curve(p(25)),
+                loop_b: float_curve(p(26)),
+                depth: tick(l, 27),
+                tick: tick(l, 28),
+                flag31: int(l, 31),
+                curve32: float_curve(p(32)),
+                flag34: int(l, 34),
+                tail: [
+                    int(l, 18),
+                    int(l, 19),
+                    int(l, 30),
+                    int(l, 33),
+                    int(l, 35),
+                    int(l, 36),
+                    int(l, 37),
+                ],
+            },
         },
         107 => Look::RadialBlur {
             texture: int(l, 2),
@@ -2213,6 +2324,9 @@ impl NodeRt {
                 blend,
                 width,
                 height,
+                width_scale,
+                height_scale,
+                uniform,
                 color,
                 frames,
                 spin,
@@ -2242,7 +2356,16 @@ impl NodeRt {
                 }
                 let v = self.visual.as_ref().unwrap();
                 let roll = self.roll + spin.at(t) * t;
-                let scale = Vec3::new(width.at(t) * k, height.at(t) * k, 1.0);
+                // Slot 3/4 `def+0x30`/`def+0x38`, multiplied into the particle width/height
+                // at `0x835b9950`/`0x835b9970`; bit 0 of `def+0xb4` copies width to height at
+                // `0x835b9954`.
+                let w = width.at(t) * width_scale;
+                let h = if *uniform {
+                    w
+                } else {
+                    height.at(t) * height_scale
+                };
+                let scale = Vec3::new(w * k, h * k, 1.0);
                 let tf = Transform {
                     translation: pos,
                     rotation: cx.camera_rot * Quat::from_rotation_z(roll),
@@ -4846,6 +4969,184 @@ mod tests {
         let mut s = (roll.speed.0, 0.0);
         super::advance_motion(&roll, 1.0, &mut s.0, &mut s.1, 0.0, 1.0 / 60.0);
         assert!((s.1 - 20.0 / 60.0).abs() < 1e-6, "travel {}", s.1);
+    }
+
+    #[test]
+    fn action_59_particle_billboard_reads_every_authored_slot() {
+        // 0x8319a51c registers action 59 -> ctor 0x83199b40 -> def reader 0x835b8840, which
+        // indexes the param array at 4*slot; 0x835b91c0 stamps id 59 into the produced def.
+        // The clone 0x8319a200 maps [0]->+0x20, [12]->+0x24, [6]->+0x28, [7]->+0x2c,
+        // [15]->technique 4/5 (non-zero) vs 2/3 (zero) at 0x8319a320/0x8319a38c, and the
+        // draw 0x835b9768 reads +0x28 as orientationType, +0x30/+0x38 as width/height scales
+        // (0x835b9950/0x835b9970), +0xb4 bit 0 to copy width into height, +0x20 as texture
+        // and +0x58/+0x5c as columns/frames.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        fn roots(eff: &acvd_formats::ffx::Effect) -> Vec<std::sync::Arc<super::NodeDef>> {
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect()
+        }
+        fn find<'a>(
+            ns: &'a [std::sync::Arc<super::NodeDef>],
+            pick: &dyn Fn(&super::Look) -> bool,
+        ) -> Option<&'a super::Look> {
+            for n in ns {
+                if let Some(l @ super::Look::Billboard { .. }) = &n.look {
+                    if pick(l) {
+                        return Some(l);
+                    }
+                }
+                if let Some(l) = find(&n.children, pick) {
+                    return Some(l);
+                }
+                if let super::Kind::Spawner { child, .. } = &n.kind {
+                    if let Some(l) = find(child, pick) {
+                        return Some(l);
+                    }
+                }
+            }
+            None
+        }
+        let billboard = |id: i32, pick: &dyn Fn(&super::Look) -> bool| {
+            let eff = load(id);
+            let ns = roots(&eff);
+            find(&ns, pick)
+                .cloned()
+                .unwrap_or_else(|| panic!("f{id:07} must parse an action-59 billboard"))
+        };
+
+        // f0000119 keeps its booster glow at texture 1037: 5 m at 0.083 s, then 4 m wide and
+        // (uniform, [5]=1) 4 m high at 0.2 s. [15]=0 selects the alpha technique.
+        let f119 = billboard(119, &|l| {
+            matches!(l, super::Look::Billboard { texture: 1037, .. })
+        });
+        let super::Look::Billboard {
+            texture,
+            blend,
+            width,
+            height,
+            width_scale,
+            height_scale,
+            uniform,
+            orientation,
+            draw_mode,
+            frames,
+            extra,
+            ..
+        } = &f119
+        else {
+            unreachable!()
+        };
+        assert_eq!(*texture, 1037);
+        assert_eq!(*blend, super::Blend::Alpha, "slot 15 = 0 -> technique 2/3");
+        assert!((width.at(0.083) - 5.0).abs() < 1e-3);
+        assert!((height.at(0.083) - 5.0).abs() < 1e-3);
+        assert_eq!((*width_scale, *height_scale), (1.0, 1.0));
+        assert!(*uniform, "slot 5 = 1 copies width into height");
+        assert_eq!(*orientation, 1, "slot 6 = camera-facing orientationType");
+        assert_eq!(*draw_mode, 4, "slot 7");
+        assert_eq!((frames.cols, frames.total), (1, 1));
+        assert_eq!(extra.second_texture, 0, "slot 12");
+        assert_eq!(
+            (extra.material_arg0, extra.material_arg1),
+            (-1, 0),
+            "[13]/[14]"
+        );
+        assert_eq!(extra.uv_scale, (1.0, 1.0), "slot 23");
+        assert_eq!(extra.fade, -1.0, "slot 24 takes the simple draw path");
+        assert!((extra.tick + 1.0 / 60.0).abs() < 1e-6, "slot 28");
+        assert_eq!(extra.flag31, 1, "slot 31");
+        assert!((extra.curve32.at(0.0) - 1.0).abs() < 1e-6, "slot 32");
+        assert_eq!(extra.flag34, 1, "slot 34");
+        // Slot 20 is a kind-79 pair here; 0x835b8a5c rejects anything but kind 3 and
+        // 0x835b8b5c substitutes the empty default, so the def has no authored frame range.
+        assert_eq!(extra.frame_range, (0, 0), "slot 20 kind gate");
+
+        // f0000300 authors [15]=1 -> additive technique 4/5.
+        let f300 = billboard(300, &|l| {
+            matches!(l, super::Look::Billboard { texture: 1037, .. })
+        });
+        let super::Look::Billboard { blend, .. } = &f300 else {
+            unreachable!()
+        };
+        assert_eq!(*blend, super::Blend::Add);
+
+        // f0000303 scales 4 m to 6 m and 14 m to 21 m: [3]/[4]=1.5, and [5]=1 discards
+        // the authored 13 m height in favour of the scaled width (0x835b9954).
+        let f303 = billboard(303, &|l| {
+            matches!(l, super::Look::Billboard { texture: 1038, .. })
+        });
+        let super::Look::Billboard {
+            width,
+            height,
+            width_scale,
+            height_scale,
+            uniform,
+            ..
+        } = &f303
+        else {
+            unreachable!()
+        };
+        assert_eq!((*width_scale, *height_scale), (1.5, 1.5));
+        assert!((width.at(0.0) - 4.0).abs() < 1e-3);
+        assert!((height.at(0.0) - 6.0).abs() < 1e-3);
+        assert!(*uniform);
+        let w = width.at(0.167) * width_scale;
+        let h = if *uniform {
+            w
+        } else {
+            height.at(0.167) * height_scale
+        };
+        assert!((w - 21.0).abs() < 1e-2, "scaled width {w}");
+        assert!((h - 21.0).abs() < 1e-2, "uniform height {h}");
+
+        // f0000121 carries three glows; texture 901 has [15]=0 (alpha) and [5]=0 (free
+        // height), while 1038 has [15]=1 (additive).
+        let f121 = load(121);
+        let ns = roots(&f121);
+        let alpha = find(&ns, &|l| {
+            matches!(l, super::Look::Billboard { texture: 901, .. })
+        })
+        .expect("f0000121 texture 901 billboard");
+        let add = find(&ns, &|l| {
+            matches!(l, super::Look::Billboard { texture: 1038, .. })
+        })
+        .expect("f0000121 texture 1038 billboard");
+        assert!(matches!(
+            alpha,
+            super::Look::Billboard {
+                blend: super::Blend::Alpha,
+                uniform: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            add,
+            super::Look::Billboard {
+                blend: super::Blend::Add,
+                uniform: true,
+                ..
+            }
+        ));
     }
 
     #[test]
