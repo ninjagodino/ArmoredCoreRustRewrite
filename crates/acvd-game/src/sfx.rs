@@ -1382,10 +1382,28 @@ struct ClusterDef {
     max: usize,
     emitter: Emitter,
     look: ParticleLook,
-    /// Downward acceleration (m/s², negative rises) over particle age, times a per-particle range.
-    gravity: (Curve, (f32, f32)),
-    /// Speed change per second over particle age.
+    /// Action 55 (`FXClusterMovement_Acceleration`).
+    motion: ClusterMotion,
+}
+
+/// Action 55's five serialized params, built by `0x83147910` and evaluated by `0x83147dc8`
+/// through the shared cluster kernel `0x8316cd20`. The create stores `[0]`/`[1]`/`[2]` as
+/// curves at `+0x18`/`+0x20`/`+0x28`, `[3]` as an int at `+0x30` and `[4]` as a float at
+/// `+0x34`.
+#[derive(Clone, Debug)]
+struct ClusterMotion {
+    /// `[0]` Downward acceleration over particle age (m/s², positive falls).
+    gravity: Curve,
+    /// `[1]` Speed change per second over particle age (negative slows, positive speeds up).
     drag: Curve,
+    /// `[2]` Per-particle gravity multiplier sampled as a range (`FloatPair`).
+    gravity_range: (f32, f32),
+    /// `[4]` Scale of the scene wind/acceleration field: `0x83147dc8` passes `+0x34` as
+    /// `f3` and `0x8316ceec` multiplies the vector fetched from the global scene object
+    /// (`0x83b687d4`, set through `0x8316ccf0`) by it. Zero on all still-air effects.
+    /// `[3]` (int at `+0x30`) is forwarded to the scene resolver at `0x8316d114` and is zero
+    /// in every shipped effect, so it carries no state.
+    wind_scale: f32,
 }
 
 /// The three `FXMovementAcceleration` runtime classes selected by `0x83122c70`: normal
@@ -1675,8 +1693,7 @@ fn node(id: i32, l: &ParamList) -> Option<NodeDef> {
                 max: cluster_max(int(l, 10)),
                 emitter: Emitter::read(action(l, 12)),
                 look,
-                gravity: gravity(action(l, 13)),
-                drag: action(l, 13).map_or_else(Curve::default, |(_, m)| float_curve(param(m, 1))),
+                motion: gravity(action(l, 13)),
             }));
             n.xf = Xf::read(action(l, 14));
             n.motion = Motion::read(action(l, 15));
@@ -1694,8 +1711,7 @@ fn node(id: i32, l: &ParamList) -> Option<NodeDef> {
                 max: cluster_max(int(l, 14)),
                 emitter: Emitter::read(action(l, 1)),
                 look,
-                gravity: gravity(action(l, 2)),
-                drag: action(l, 2).map_or_else(Curve::default, |(_, m)| float_curve(param(m, 1))),
+                motion: gravity(action(l, 2)),
             }));
             n.xf = Xf::read(action(l, 3));
             n.motion = Motion::read(action(l, 4));
@@ -1715,17 +1731,33 @@ fn cluster_max(v: i32) -> usize {
     }
 }
 
-/// Cluster motion action 55: [0] gravity keys, [1] drag keys, [2] gravity range.
-fn gravity(a: Option<(i32, &ParamList)>) -> (Curve, (f32, f32)) {
+/// Cluster motion action 55, `FXClusterMovement_Acceleration` (registered by `0x83147ed0`
+/// as type `0x37`). `0x83147910` deserializes five params; `0x83147dc8` (vtable `0x82172710`
+/// `+0xc`) evaluates them through `0x8316cd20`. Slot meanings traced to the terminal math:
+/// `[0]` gravity keys, `[1]` speed-change keys, `[2]` gravity multiplier range, `[3]`
+/// scene-resolver int (always zero), `[4]` scene wind scale.
+fn gravity(a: Option<(i32, &ParamList)>) -> ClusterMotion {
     match a {
-        Some((55, l)) => (
-            float_curve(param(l, 0)),
-            match l.get(2) {
-                Some(Value::FloatPair(a, b)) => (*a, *b),
-                _ => (1.0, 1.0),
+        Some((55, l)) => ClusterMotion {
+            gravity: float_curve(param(l, 0)),
+            drag: float_curve(param(l, 1)),
+            gravity_range: if param(l, 2).is_some() {
+                pair(l, 2)
+            } else {
+                (1.0, 1.0)
             },
-        ),
-        _ => (Curve::constant(0.0), (1.0, 1.0)),
+            wind_scale: match param(l, 4).map(|p| &p.value) {
+                Some(Value::Float(v)) => *v,
+                Some(Value::Int(v)) => *v as f32,
+                _ => 0.0,
+            },
+        },
+        _ => ClusterMotion {
+            gravity: Curve::constant(0.0),
+            drag: Curve::default(),
+            gravity_range: (1.0, 1.0),
+            wind_scale: 0.0,
+        },
     }
 }
 
@@ -1769,8 +1801,12 @@ fn sparks(l: &ParamList) -> ClusterDef {
             streak: pair(l, 4),
             follow: false,
         },
-        gravity: (Curve::constant(1.0), pair(l, 16)),
-        drag: Curve::constant(0.0),
+        motion: ClusterMotion {
+            gravity: Curve::constant(1.0),
+            drag: Curve::constant(0.0),
+            gravity_range: pair(l, 16),
+            wind_scale: 0.0,
+        },
     }
 }
 
@@ -1901,6 +1937,9 @@ struct Cx<'a, 'w, 's> {
     intensity: f32,
     camera: Vec3,
     camera_rot: Quat,
+    /// Scene wind/acceleration vector from the 360 FX scene object (`0x83b687d4`); action 55
+    /// slot `[4]` scales it. The rewrite's maps currently author no wind, so this stays zero.
+    wind: Vec3,
     owner: Entity,
     /// Transforms and lights to write to existing visuals once the step is done.
     moves: Vec<(Entity, Transform, Option<PointLight>)>,
@@ -2118,6 +2157,22 @@ fn advance_motion(
     // (`0x8316b390`) before storing; our base/spin composition already does that.
     let _local_space = motion.local_space;
     *travel += *speed * dt;
+}
+
+/// One cluster kernel step, matching `0x8316cd20`: gravity `[0]` is integrated over the
+/// frame, then speed change `[1]` scales the velocity along its own direction, and the
+/// scene vector is scaled by `[4]` and added. `down`/`wind` are already in the particle's
+/// space (world for detached particles, emitter-local otherwise).
+fn step_particle(p: &mut Particle, m: &ClusterMotion, dt: f32, down: Vec3, wind: Vec3) {
+    p.age += dt;
+    p.vel += (down * m.gravity.at(p.age) * p.gravity + wind * m.wind_scale) * dt;
+    let drag = m.drag.at(p.age);
+    let s = p.vel.length();
+    if drag != 0.0 && s > 0.0 {
+        p.vel *= (s + drag * dt).max(0.0) / s;
+    }
+    p.pos += p.vel * dt;
+    p.angle += p.spin * dt;
 }
 
 impl NodeRt {
@@ -2694,17 +2749,12 @@ impl NodeRt {
         let scale = scale_of(world);
         let down_world = Vec3::NEG_Y * scale;
         let down_local = scale * world.inverse().transform_vector3(Vec3::NEG_Y);
+        let wind_world = cx.wind * scale;
+        let wind_local = scale * world.inverse().transform_vector3(cx.wind);
         for p in &mut self.particles {
-            p.age += dt;
             let down = if p.world { down_world } else { down_local };
-            p.vel += down * c.gravity.0.at(p.age) * p.gravity * dt;
-            let drag = c.drag.at(p.age);
-            let s = p.vel.length();
-            if drag != 0.0 && s > 0.0 {
-                p.vel *= (s + drag * dt).max(0.0) / s;
-            }
-            p.pos += p.vel * dt;
-            p.angle += p.spin * dt;
+            let wind = if p.world { wind_world } else { wind_local };
+            step_particle(p, &c.motion, dt, down, wind);
         }
         self.particles.retain(|p| p.age < p.life);
         self.draw_batch(c, world, cx);
@@ -2776,7 +2826,7 @@ impl NodeRt {
             spin: c.look.spin.at(0.0) * rng.range(c.look.spin_range),
             frame: rng.range(c.look.start_frame).floor(),
             streak: rng.range(c.look.streak),
-            gravity: rng.range(c.gravity.1),
+            gravity: rng.range(c.motion.gravity_range),
             world: in_world,
         }
     }
@@ -3025,6 +3075,7 @@ fn simulate(
             intensity,
             camera,
             camera_rot,
+            wind: Vec3::ZERO,
             owner: entity,
             moves: Vec::new(),
             haze: Vec::new(),
@@ -4402,6 +4453,7 @@ mod tests {
                     intensity: 1.0,
                     camera: bevy::prelude::Vec3::ZERO,
                     camera_rot: bevy::prelude::Quat::IDENTITY,
+                    wind: bevy::prelude::Vec3::ZERO,
                     owner,
                     moves: Vec::new(),
                     haze: Vec::new(),
@@ -4770,6 +4822,7 @@ mod tests {
                     intensity: 1.0,
                     camera: bevy::prelude::Vec3::ZERO,
                     camera_rot: bevy::prelude::Quat::IDENTITY,
+                    wind: bevy::prelude::Vec3::ZERO,
                     owner,
                     moves: Vec::new(),
                     haze: Vec::new(),
@@ -4969,6 +5022,148 @@ mod tests {
         let mut s = (roll.speed.0, 0.0);
         super::advance_motion(&roll, 1.0, &mut s.0, &mut s.1, 0.0, 1.0 / 60.0);
         assert!((s.1 - 20.0 / 60.0).abs() < 1e-6, "travel {}", s.1);
+    }
+
+    #[test]
+    fn action_55_cluster_motion_reads_every_authored_slot() {
+        // 0x83147ed0 registers FXClusterMovement_Acceleration as type 0x37; 0x83147910
+        // reads its five serialized params into three curves (+0x18/+0x20/+0x28), an int
+        // (+0x30) and a float (+0x34). Vtable 0x82172710 +0xc = 0x83147dc8 samples +0x18
+        // at the node age and +0x20/+0x28 per particle, forwards +0x30 to the scene
+        // resolver (0x8316d114) and passes +0x34 as f3 to 0x8316cd20, which multiplies the
+        // 0x83b687d4 scene vector by it at 0x8316ceec. So: [0] gravity keys, [1] speed
+        // change per second, [2] per-particle gravity range, [3] zero scene-resolver int,
+        // [4] scene wind scale.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        let motion = |id: i32, pick: &dyn Fn(&super::ClusterMotion) -> bool| {
+            let eff = load(id);
+            let mut lists = Vec::new();
+            fn collect<'a>(pl: &'a super::ParamList, out: &mut Vec<&'a super::ParamList>) {
+                for p in &pl.params {
+                    if let super::Value::Node(k, sub) = &p.value {
+                        if p.kind == 38 && *k == 55 {
+                            out.push(sub);
+                        }
+                        collect(sub, out);
+                    }
+                }
+            }
+            collect(&eff.params1, &mut lists);
+            for a in eff.states.first().into_iter().flat_map(|s| &s.actions) {
+                collect(&a.params, &mut lists);
+            }
+            lists
+                .into_iter()
+                .map(|l| super::gravity(Some((55, l))))
+                .find(|m| pick(m))
+                .expect("action 55 params")
+        };
+
+        // f0000119 normal kick: every slot is zero/neutral.
+        let idle = motion(119, &|_| true);
+        assert_eq!(idle.gravity.at(0.0), 0.0, "[0]");
+        assert_eq!(idle.drag.at(0.0), 0.0, "[1]");
+        assert_eq!(idle.gravity_range, (1.0, 1.0), "[2]");
+        assert_eq!(idle.wind_scale, 0.0, "[4]");
+
+        // f0000300 smoke: [0] -3 -> -2 and the rare non-zero [4] = 0.2.
+        let smoke = motion(300, &|m| m.wind_scale != 0.0);
+        assert!((smoke.gravity.at(0.0) + 3.0).abs() < 1e-4, "[0] at 0");
+        assert!((smoke.gravity.at(0.4) + 2.0).abs() < 1e-4, "[0] at 0.4");
+        assert_eq!(smoke.drag.at(0.4), 0.0, "[1]");
+        assert!((smoke.wind_scale - 0.2).abs() < 1e-5, "[4]");
+
+        // f0000766 parent burst: [0] -5 -> -3.5 over 0.417 s.
+        let burst = motion(766, &|m| m.gravity.at(0.0) < -1.0);
+        assert!((burst.gravity.at(0.0) + 5.0).abs() < 1e-4, "[0] at 0");
+        assert!((burst.gravity.at(0.5) + 3.5).abs() < 1e-4, "[0] at 0.5");
+
+        // f0001406 ground dust: [0] 0 -> 50 over 0.25 s.
+        let dust = motion(1406, &|m| m.gravity.at(0.25) > 10.0);
+        assert!((dust.gravity.at(0.25) - 50.0).abs() < 1e-3, "[0] at 0.25");
+
+        // f0004104: non-default [2] range (0.7..1.3) and [4] = 1.
+        let range = motion(4104, &|m| m.gravity_range != (1.0, 1.0));
+        assert!((range.gravity_range.0 - 0.7).abs() < 1e-5, "[2] min");
+        assert!((range.gravity_range.1 - 1.3).abs() < 1e-5, "[2] max");
+        assert_eq!(range.wind_scale, 1.0, "[4]");
+
+        // f0001404 walk dust: [1] reaches -5 by 0.083 s.
+        let walk = motion(1404, &|m| m.drag.at(0.083) < -1.0);
+        assert!((walk.drag.at(0.083) + 5.0).abs() < 0.05, "[1] at 0.083");
+
+        // f0001218 sparks: [0] 0 -> 30 and [1] 0 -> -5 at 0.2 s.
+        let spark = motion(1218, &|m| m.gravity.at(0.2) > 10.0);
+        assert!((spark.gravity.at(0.2) - 30.0).abs() < 1e-3, "[0] at 0.2");
+        assert!((spark.drag.at(0.2) + 5.0).abs() < 1e-3, "[1] at 0.2");
+
+        // 0x8316cd20: [4] scales the scene vector and adds it, then [0]/[1] integrate.
+        let dt = 1.0 / 60.0;
+        let mut p = super::Particle {
+            pos: Vec3::ZERO,
+            vel: Vec3::ZERO,
+            dir: bevy::prelude::Quat::IDENTITY,
+            age: -dt,
+            life: 1.0,
+            size: Vec3::ONE,
+            tint: Vec4::ONE,
+            angle: 0.0,
+            spin: 0.0,
+            frame: 0.0,
+            streak: 0.0,
+            gravity: 1.0,
+            world: true,
+        };
+        super::step_particle(&mut p, &smoke, dt, Vec3::NEG_Y, Vec3::X * 10.0);
+        assert!(
+            (p.vel.y - 3.0 * dt).abs() < 1e-4,
+            "[0] gravity {}",
+            p.vel.y
+        );
+        assert!(
+            (p.vel.x - 2.0 * dt).abs() < 1e-4,
+            "[4] wind scale {}",
+            p.vel.x
+        );
+
+        let mut q = super::Particle {
+            age: 0.2 - dt,
+            vel: Vec3::NEG_Y * 100.0,
+            ..p
+        };
+        super::step_particle(&mut q, &spark, dt, Vec3::NEG_Y, Vec3::ZERO);
+        let want = 100.0 + (30.0 - 5.0) * dt;
+        assert!(
+            (-q.vel.y - want).abs() < 2e-3,
+            "[1] drag: speed {} want {}",
+            -q.vel.y,
+            want
+        );
+
+        // [2] is the multiplier handed to each spawned particle.
+        let mut rng = super::Rng(0x51f5_1a5d);
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for _ in 0..32 {
+            let g = rng.range(range.gravity_range);
+            lo = lo.min(g);
+            hi = hi.max(g);
+        }
+        assert!(
+            lo >= 0.7 - 1e-6 && hi <= 1.3 + 1e-6 && hi - lo > 0.1,
+            "[2] range must be sampled per particle: {lo}..{hi}"
+        );
     }
 
     #[test]
@@ -5335,6 +5530,7 @@ mod tests {
                     intensity: 1.0,
                     camera: bevy::prelude::Vec3::ZERO,
                     camera_rot: bevy::prelude::Quat::IDENTITY,
+                    wind: bevy::prelude::Vec3::ZERO,
                     owner,
                     moves: Vec::new(),
                     haze: Vec::new(),
