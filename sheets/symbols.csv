@@ -484,3 +484,17 @@ addr,name,summary,evidence
 0x828890e8,Skeleton_isBoneInChain,"Recursively walks the skeleton's parent nodes by name and returns true when the bone participates in the given root chain (used to attach a weapon arm at l_kata/r_kata).","x360dis 0x828890e8: repeated vtable+0x14/0x10 parent lookups; 0x8327aaa0 name compare; recursion"
 
 
+0x828af3b0,BladeState_start,"Creates BladeState from the actor blade descriptor: allocates a slot with 0x828ac440, selects the 0x83714048 clip-set row and stores it at +0x18.","x360dis 0x828af3b0: bl 0x828ac440, stw row at +0x18/+0x1c, bl 0x828ad010 ctor"
+0x8283ec20,AcAction_startBlade,"Actor blade attack entry: passes actor+0x144 BladeState pool, actor+0x78/+0x7c masks and the 8-byte attack descriptor to 0x828ad698, then starts the action.","x360dis 0x8283ec20: lwz r5,0x7c; lwz r4,0x78; addi r3,0x144; bl 0x828ad698; bl 0x8283d6d0"
+0x828ad698,Blade_startDescriptor,"Loads the first 8 bytes of the attack descriptor and tail-calls BladeState_start 0x828af3b0.","x360dis 0x828ad698: ld r6,0(r6); b 0x828af3b0"
+0x828ad610,BladeAttack_variantCode,"Returns 0..3 from bits 0/1 at attack descriptor +8, used by Blade Phase 1 to gate the swing variant.","x360dis 0x828ad610: ld 8(r3), rlwinm bit1/bit0; caller 0x828add60"
+0x828af830,BladeClipSet_find,"Scans the 13-entry 0x3c-byte clip-set table 0x83714048 for the (weapon type, side/stage) key and writes the row pointer plus flag into the descriptor.","x360dis 0x828af830: addi r10 table 0x83714048, loop 0x3c stride, cmp 0/4, bl 0x828af650"
+0x828af808,BladeClipSet_rowByIndex,"Maps an index 0..12 directly to the 0x83714048 clip-set row (weapon +0x38 path).","x360dis 0x828af808: mulli r11,r3,0x3c; addi row table 0x83714048"
+0x828af650,BladeClipSet_write,"Writes the selected clip-set row pointer and its index/flag into the 8-byte attack descriptor.","x360dis 0x828af650: stw r4,0(r3); stw r5,4(r3); blr"
+0x828af548,BladeAttack_sideClass,"Returns 1 for attack descriptor byte0==1, 2 for byte0>1, else 0; the hand-blade left/right selector ORed into the clip-set key.","x360dis 0x828af548: lbz 0(r3), addi -1/-2, subfe, and 2"
+0x828af780,BladeClipSet_defaultRow,"Returns clip-set row 0 (0x83714048) as the no-match fallback.","x360dis 0x828af780: lis/addi 0x83714048; blr"
+0x828af990,BladeAttackDescriptor_fromWeapon,"Builds the 8-byte blade descriptor from weapon +0x34 mask and +0x38 clip-set row index.","x360dis 0x828af990: lwz 0x34(r11), lwz 0x38(r11); bl 0x828af808; bl 0x828af650"
+0x828af8b8,BladeAttackDescriptor_fromAction,"Builds the 8-byte blade descriptor from the actor attack descriptor and weapon side class.","x360dis 0x828af8b8: lwz 4(r4), bl 0x828af548, bl 0x828af830"
+0x828af6d8,BladeClipRow_phase2Clip,"Reads BladeState+0x18 clip-set row +0x20 when the +0x28 downward flag is set, else +0x1c.","x360dis 0x828af6d8: lwz 0(r3), lwz 0x20(r11) or 0x1c(r11)"
+0x828ad450,BladeClipRow_phase2Select,"Returns the BladeState clip-set row phase-2 clip: downward flag from +0x28 selects row+0x20, else row+0x1c.","x360dis 0x828ad450: bl 0x828ad008; addi r3,r10,0x18; bl 0x828af6d8"
+0x828af6c8,BladeClipRow_phase0Clip,"Returns BladeState clip-set row +0x24 (charge clip id).","x360dis 0x828af6c8: lwz 0(r3), lwz 0x24(r11)"

@@ -2416,6 +2416,9 @@ pub fn fire(
     };
     if arms.weapon_arm {
         let want_wa = want[0] || want[1];
+        // One cat-10 blade in `hands[0]`; the pressed trigger selects the active Vendetta
+        // blade chain and hit socket (left-only = left, right/both = right).
+        let wa_side = usize::from(want[1] && !want[0]);
         let arm_stance = arms.weapon_arm_gun.stance;
         // One clock for the whole sim: 60 Hz fixed steps driven from wall-clock seconds, so
         // 60/144/240 FPS all reach the same clip frame at the same time.
@@ -2494,7 +2497,7 @@ pub fn fire(
                             .and_then(|f| f.locked.as_ref())
                             .map(|l| (l.entity.to_bits(), l.world_pos));
                         let launch = BladeLaunch {
-                            hand_idx: 0,
+                            hand_idx: wa_side,
                             // am7020/am7610 family body action 221 (`0xdd`, 0x82883370);
                             // the 40-frame `a00_006` arm clip runs from BladePhase::Swing.
                             body_action: 221,
@@ -2820,9 +2823,16 @@ pub fn fire(
         }
         if let Some(anims) = body.anims.as_mut() {
             anims.sync_weapon_arm_hand_weapons(arm_engaged, frames);
+            let body_sweep = body.motion.as_ref().map_or([Quat::IDENTITY; 2], |m| {
+                WeaponArmRig::body_arm_sweep(&m.clip, &m.skeleton, m.frame)
+            });
             if let Some(wa) = anims.weapon_arm.as_mut() {
-                let tae_events =
-                    wa.sync_state_blade(&arms.weapon_arm_state, pilot.blade.as_ref(), frames);
+                let tae_events = wa.sync_state_blade(
+                    &arms.weapon_arm_state,
+                    pilot.blade.as_ref(),
+                    body_sweep,
+                    frames,
+                );
                 wa.apply(&mut posed);
                 play_weapon_arm_tae(
                     &tae_events,
@@ -5967,6 +5977,16 @@ struct WeaponArmRig {
     blade_body: bool,
     /// Attack clip frame, advanced from `BladePhase::Swing` entry and held through recovery.
     blade_frame: f32,
+    /// Pressed trigger side for the Vendetta swing (0 right, 1 left). The 360 clip-set table
+    /// shares the two-side body clip, so the side only selects which blade chain/hit socket is
+    /// active; both `*_armwepunit_01` trees still follow their own body-clip arm track.
+    #[allow(dead_code)]
+    blade_side: usize,
+    /// Per-side shoulder sweep sampled from the weapon-arm body clip (`a01_120/121`) as the
+    /// delta from frame 0 (`l_arm01 * l_arm02`, `r_arm01 * r_arm02`). Applied to
+    /// `*_armwepunit_01` so the whole deployed assembly (units 01..07 + folded stowed-gun
+    /// chain) sweeps as one rigid unit while `*_armhand` keeps its relation to unit 01.
+    blade_sweep: [Quat; 2],
     /// Deployed rack pose captured from the attack clip's frame 0 for every part joint. The
     /// `a00_006` static 1-key tracks are the authored rack pose; the snapshot also guarantees
     /// units 01..06 stay there if a clip omits or zeroes a track.
@@ -6057,6 +6077,8 @@ impl WeaponArmRig {
             blade_attack: false,
             blade_body: false,
             blade_frame: 0.0,
+            blade_side: 0,
+            blade_sweep: [Quat::IDENTITY; 2],
             blade_base: Vec::new(),
             accum: 0.0,
         })
@@ -6324,6 +6346,43 @@ impl WeaponArmRig {
         self.drain_tae_events()
     }
 
+    /// Shoulder sweep of one side of the weapon-arm body clip, as a delta from frame 0.
+    /// `a01_120/121` (acmotion rows 309-312) carry the wide slash on `l/r_arm01..arm02`; the
+    /// part's `a00_006` only translates the `*_armwepunit_07` hinges. The 360's weapon-arm
+    /// clip-set row 7 (`0x83714048`) is shared by both triggers, so both sides are sampled.
+    fn body_arm_sweep(clip: &ani::Anim, skeleton: &ani::Anim, frame: f32) -> [Quat; 2] {
+        fn side_rotation(clip: &ani::Anim, skeleton: &ani::Anim, prefix: &str, frame: f32) -> Quat {
+            let mut q = Quat::IDENTITY;
+            for bone in ["arm01", "arm02"] {
+                let name = format!("{prefix}_{bone}");
+                let Some(index) = skeleton
+                    .bones
+                    .iter()
+                    .position(|b| b.rest.as_ref().is_some_and(|r| r.name == name))
+                else {
+                    continue;
+                };
+                let rest = skeleton.bones[index].rest.as_ref();
+                let rotation = clip
+                    .bones
+                    .get(index)
+                    .and_then(|b| b.track.rotation(frame))
+                    .or_else(|| rest.map(|r| ani::euler_quat(r.euler)))
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                q *= Quat::from_array(rotation);
+            }
+            q
+        }
+        let frame = frame.clamp(0.0, clip.frames.saturating_sub(1) as f32);
+        let mut out = [Quat::IDENTITY; 2];
+        for (side, prefix) in ["l", "r"].into_iter().enumerate() {
+            let start = side_rotation(clip, skeleton, prefix, 0.0);
+            let now = side_rotation(clip, skeleton, prefix, frame);
+            out[side] = start.inverse() * now;
+        }
+        out
+    }
+
     /// State-aware presentation sync: a built-in weapon arm's blade (`body_action == 221`,
     /// `am7020` Vendetta) plays its 40-frame `a00_006` attack clip from `BladePhase::Swing`
     /// entry and holds the last frame through the body recovery. This bypasses the ranged
@@ -6332,9 +6391,23 @@ impl WeaponArmRig {
         &mut self,
         state: &acvd_sim::weapons::WeaponArmState,
         blade: Option<&acvd_sim::motion::BladeAction>,
+        body_sweep: [Quat; 2],
         frames: f32,
     ) -> Vec<pose::TaeFired> {
         let body_blade = blade.is_some_and(|b| b.launch.body_action == 221);
+        if body_blade {
+            self.blade_side = blade.map_or(0, |b| b.launch.hand_idx.min(1));
+            // The part is a mirrored pair: give the pressed side the authored arm-track
+            // sweep and the opposite side the mirrored track, so either trigger swings its
+            // own blade through the same wide arc.
+            self.blade_sweep = if self.blade_side == 0 {
+                body_sweep
+            } else {
+                [body_sweep[1], body_sweep[0]]
+            };
+        } else {
+            self.blade_sweep = [Quat::IDENTITY; 2];
+        }
         self.blade_body = body_blade;
         let active = blade.is_some_and(|b| {
             b.launch.body_action == 221
@@ -6439,6 +6512,25 @@ impl WeaponArmRig {
             .collect()
     }
 
+    /// Applies the sampled body arm sweep to the deployed assembly root. `*_armwepunit_01` is
+    /// the common root of both the blade housing (02..07) and the folded stowed-gun chain
+    /// (`armroot`/`arm01..armhand`), so one rotation swings the whole deployed Vendetta arm
+    /// while `*_armhand` keeps its rack relation to unit 01.
+    fn with_sweep(&self, bone: usize, mut transform: Transform) -> Transform {
+        let name = self
+            .skeleton
+            .bones
+            .get(bone)
+            .and_then(|b| b.rest.as_ref())
+            .map(|r| r.name.as_str())
+            .unwrap_or("");
+        if name.ends_with("_armwepunit_01") {
+            let side = usize::from(name.starts_with("l_"));
+            transform.rotation = self.blade_sweep[side] * transform.rotation;
+        }
+        transform
+    }
+
     /// Transform `apply` writes for a part joint during the a00_006 attack: moving tracks come
     /// from the attack clip, static tracks from the captured deployed-end pose. Every non-root
     /// part bone is owned, so the body clip cannot unfold the stowed-gun rack while the torso
@@ -6447,7 +6539,7 @@ impl WeaponArmRig {
         if !self.blade_attack {
             return None;
         }
-        Some(self.attack.as_ref().map_or_else(
+        let transform = self.attack.as_ref().map_or_else(
             || {
                 self.blade_base
                     .get(index)
@@ -6468,7 +6560,8 @@ impl WeaponArmRig {
                         .unwrap_or_else(|| self.sample_joint_at(attack, bone, self.blade_frame))
                 }
             },
-        ))
+        );
+        Some(self.with_sweep(bone, transform))
     }
 
     /// Deployed rack pose of one part joint. `a00_006`'s frame 0 carries the authored pose in
@@ -6504,10 +6597,11 @@ impl WeaponArmRig {
         if self.blade_body && !stowed {
             // Charge/dash: body action 221's body clip already animates the arm chain for a
             // hand weapon. The weapon-arm part clip owns its own skeleton, so hold the
-            // authored Deployed pose and let c_center/core_01 carry the whole assembly.
+            // authored Deployed pose and let the sampled body-clip shoulder sweep carry the
+            // whole assembly.
             for &(entity, bone) in &self.joints {
                 if let Ok((mut current, _)) = posed.get_mut(entity) {
-                    *current = self.deployed_joint(bone);
+                    *current = self.with_sweep(bone, self.deployed_joint(bone));
                 }
             }
             return;
@@ -9507,6 +9601,8 @@ mod tests {
                 blade_attack: false,
                 blade_body: false,
                 blade_frame: 0.0,
+                blade_side: 0,
+                blade_sweep: [Quat::IDENTITY; 2],
                 blade_base: Vec::new(),
                 accum: 0.0,
             }
@@ -9961,10 +10057,17 @@ mod tests {
     }
 
     fn blade_action_221(phase: acvd_sim::motion::BladePhase) -> acvd_sim::motion::BladeAction {
+        blade_action_221_side(phase, 0)
+    }
+
+    fn blade_action_221_side(
+        phase: acvd_sim::motion::BladePhase,
+        hand_idx: usize,
+    ) -> acvd_sim::motion::BladeAction {
         use acvd_sim::motion::{BladeAction, BladeLaunch};
         BladeAction {
             launch: BladeLaunch {
-                hand_idx: 0,
+                hand_idx,
                 body_action: 221,
                 physical: true,
                 target: None,
@@ -10022,7 +10125,7 @@ mod tests {
         state.phase = simw::WeaponArmPhase::Deployed;
 
         let mut blade = blade_action_221(acvd_sim::motion::BladePhase::Charge);
-        let _ = wa.sync_state_blade(&state, Some(&blade), 1.0);
+        let _ = wa.sync_state_blade(&state, Some(&blade), [Quat::IDENTITY; 2], 1.0);
         assert_eq!(
             wa.phase,
             WeaponArmPhase::Deployed,
@@ -10035,7 +10138,7 @@ mod tests {
         );
 
         blade.phase = acvd_sim::motion::BladePhase::Swing;
-        let events = wa.sync_state_blade(&state, Some(&blade), 1.0);
+        let events = wa.sync_state_blade(&state, Some(&blade), [Quat::IDENTITY; 2], 1.0);
         assert_eq!(wa.phase, WeaponArmPhase::Firing);
         assert_eq!(wa.frame, 0.0, "swing entry must show a00_006 frame 0");
         assert_eq!(wa.active_clip().frames, 40);
@@ -10047,21 +10150,21 @@ mod tests {
             "am7020 attack TAE anim 6 has no FFX"
         );
 
-        let _ = wa.sync_state_blade(&state, Some(&blade), 1.0);
+        let _ = wa.sync_state_blade(&state, Some(&blade), [Quat::IDENTITY; 2], 1.0);
         assert_eq!(wa.frame, 1.0);
         for _ in 0..100 {
-            let _ = wa.sync_state_blade(&state, Some(&blade), 1.0);
+            let _ = wa.sync_state_blade(&state, Some(&blade), [Quat::IDENTITY; 2], 1.0);
         }
         assert_eq!(wa.frame, 39.0, "a00_006 must hold its 40th frame");
 
         blade.phase = acvd_sim::motion::BladePhase::Recovery;
-        let _ = wa.sync_state_blade(&state, Some(&blade), 1.0);
+        let _ = wa.sync_state_blade(&state, Some(&blade), [Quat::IDENTITY; 2], 1.0);
         assert_eq!(
             wa.frame, 39.0,
             "recovery must not restart or stretch a00_006"
         );
 
-        let _ = wa.sync_state_blade(&state, None, 1.0);
+        let _ = wa.sync_state_blade(&state, None, [Quat::IDENTITY; 2], 1.0);
         assert_eq!(wa.phase, WeaponArmPhase::Deployed);
         assert_eq!(wa.frame, wa.deployed_end());
     }
@@ -10257,7 +10360,7 @@ mod tests {
 
         let mut state = simw::WeaponArmState::for_part(7020);
         state.phase = simw::WeaponArmPhase::Deployed;
-        let _ = wa.sync_state_blade(&state, None, 1.0);
+        let _ = wa.sync_state_blade(&state, None, [Quat::IDENTITY; 2], 1.0);
         assert_eq!(wa.phase, WeaponArmPhase::Deployed);
         assert_eq!(wa.frame, wa.deployed_end());
     }
@@ -10293,9 +10396,14 @@ mod tests {
         );
 
         let blade = blade_action_221(acvd_sim::motion::BladePhase::Swing);
-        let mut attack_events = wa.sync_state_blade(&state, Some(&blade), 1.0);
+        let mut attack_events = wa.sync_state_blade(&state, Some(&blade), [Quat::IDENTITY; 2], 1.0);
         for _ in 0..60 {
-            attack_events.extend(wa.sync_state_blade(&state, Some(&blade), 1.0));
+            attack_events.extend(wa.sync_state_blade(
+                &state,
+                Some(&blade),
+                [Quat::IDENTITY; 2],
+                1.0,
+            ));
         }
         assert_eq!(wa.phase, WeaponArmPhase::Firing);
         assert!(
@@ -10345,7 +10453,7 @@ mod tests {
                     saw_recovery = true;
                 }
             }
-            let _ = wa.sync_state_blade(&state, blade, 1.0);
+            let _ = wa.sync_state_blade(&state, blade, [Quat::IDENTITY; 2], 1.0);
             if blade.is_some_and(|b| {
                 matches!(
                     b.phase,
@@ -10509,12 +10617,14 @@ mod tests {
         );
     }
 
-    /// Vendetta `a00_006` locks every non-root part bone to its frame-0 rack pose and only
-    /// translates the `*_armwepunit_07` blade hinge. The body `a01_156` clip twists `c_center`,
-    /// carrying the locked arm + stowed-gun assembly as one unit. The blade direction must
-    /// sweep >45 deg while `*_armhand` keeps its relation to `*_armwepunit_01`.
+    /// Vendetta `a00_006` translates only the `*_armwepunit_07` hinges. The 360 weapon-arm
+    /// clip-set table (`0x83714048` row 7, key `(2,2)`) selects acmotion rows 309/311 ->
+    /// body clips `a01_120/121`, whose `l/r_arm01..arm02` tracks carry the wide slash. The
+    /// part rig transfers that delta to `*_armwepunit_01`, so the whole deployed arm
+    /// (units 01..07 + folded stowed-gun chain) sweeps while `*_armhand` keeps its rack
+    /// relation to unit 01. The blade direction must sweep >60 deg in torso space.
     #[test]
-    fn vendetta_blade_sweeps_45_deg_and_rack_stays_locked() {
+    fn vendetta_blade_sweeps_60_deg_in_torso_space_and_rack_stays_locked() {
         use crate::assemble;
         use acvd_data::generated::ac_unit::PARAM_ACASSEMBLYDRAWING_BIN;
         use acvd_data::generated::assembly::AC_ASSEMBLY_DESIGN_ST_SLOTS;
@@ -10573,8 +10683,8 @@ mod tests {
         let mut built = pose::build(&disc, &loaded).expect("pose::build");
         let mut motion = built.motion.take().expect("body motion");
         motion
-            .play(&disc, 156, false, 1.0, [0.0; 8])
-            .expect("physical right body clip");
+            .play(&disc, 120, false, 1.0, [0.0; 8])
+            .expect("weapon-arm body clip 310 (acmotion row 310)");
 
         let mut world = World::new();
         let ac = world.spawn_empty().id();
@@ -10600,7 +10710,6 @@ mod tests {
             leg_type,
         );
         let state = simw::WeaponArmState::for_part(7020);
-        let blade = blade_action_221(acvd_sim::motion::BladePhase::Swing);
         let torso_bone = motion
             .skeleton
             .bones
@@ -10629,6 +10738,7 @@ mod tests {
                 .map(|(entity, _)| *entity)
                 .unwrap_or_else(|| panic!("{name} socket"))
         };
+        let right_unit01 = socket("r_armwepunit_01");
         let right_unit06 = socket("r_armwepunit_06");
         let right_unit07 = socket("r_armwepunit_07");
         let left_unit01 = socket("l_armwepunit_01");
@@ -10644,94 +10754,116 @@ mod tests {
                     .is_some_and(|d| d.bone == torso_bone)
             })
             .expect("c_center entity");
-        let arm04 = arm_entities[loaded[arms_li]
-            .rig
-            .bones
-            .iter()
-            .position(|b| b.name == "r_arm04")
-            .expect("r_arm04")];
-        let rest_torso = world_tf(&world, torso).rotation;
-        let mut base_arm04: Option<Quat> = None;
-        let mut max_arm = 0.0f32;
-        let mut max_torso = 0.0f32;
-        let mut max_sweep = [0.0f32; 2];
-        let mut dirs: [Option<Vec3>; 2] = [None, None];
-        let mut rel0: Option<Mat4> = None;
-        let mut max_rel_rot = 0.0f32;
-        let mut max_rel_pos = 0.0f32;
-        for tick in 0..=210 {
+        let units01 = [right_unit01, left_unit01];
+
+        let mut results = [(0.0f32, 0.0f32, 0.0f32); 2];
+        for side in 0..2 {
+            let blade = blade_action_221_side(acvd_sim::motion::BladePhase::Swing, side);
             {
                 let mut anims = world.resource_mut::<WeaponAnims>();
                 let wa = anims.weapon_arm.as_mut().expect("weapon arm rig");
-                let _ = wa.sync_state_blade(&state, Some(&blade), 1.0);
+                wa.blade_attack = false;
+                wa.blade_body = false;
+                wa.blade_frame = 0.0;
+                wa.phase = WeaponArmPhase::Deployed;
+                wa.frame = 0.0;
             }
-            world.resource_mut::<Motion>().frame = tick as f32;
-            world
-                .resource_mut::<Time<()>>()
-                .advance_by(Duration::from_secs_f32(1.0 / 60.0));
-            schedule.run(&mut world);
-            let torso_tf = world_tf(&world, torso);
-            max_torso = max_torso.max(torso_tf.rotation.angle_between(rest_torso).to_degrees());
-            for (side, (unit06, unit07)) in
-                [(right_unit06, right_unit07), (left_unit06, left_unit07)]
-                    .into_iter()
-                    .enumerate()
-            {
-                let hilt = world_tf(&world, unit06).translation;
-                let tip = world_tf(&world, unit07).translation;
-                let dir = (tip - hilt).normalize_or_zero();
-                if let Some(d0) = dirs[side] {
-                    max_sweep[side] = max_sweep[side].max(d0.angle_between(dir).to_degrees());
-                } else {
-                    dirs[side] = Some(dir);
+            world.resource_mut::<Motion>().frame = 0.0;
+            let rest_torso = world_tf(&world, torso).rotation;
+            let mut dirs: [Option<Vec3>; 2] = [None, None];
+            let mut max_sweep = [0.0f32; 2];
+            let mut max_unit01 = [0.0f32; 2];
+            let mut base_unit01: [Option<Quat>; 2] = [None, None];
+            let mut max_rel_rot = 0.0f32;
+            let mut max_rel_pos = 0.0f32;
+            let mut max_torso = 0.0f32;
+            let mut rel0: Option<Mat4> = None;
+            for tick in 0..=140 {
+                let sweep = {
+                    let m = world.resource::<Motion>();
+                    WeaponArmRig::body_arm_sweep(&m.clip, &m.skeleton, tick as f32)
+                };
+                {
+                    let mut anims = world.resource_mut::<WeaponAnims>();
+                    let wa = anims.weapon_arm.as_mut().expect("weapon arm rig");
+                    let _ = wa.sync_state_blade(&state, Some(&blade), sweep, 1.0);
                 }
-            }
-            let rel = world_tf(&world, left_unit01).to_matrix().inverse()
-                * world_tf(&world, left_hand).to_matrix();
-            if let Some(r0) = rel0 {
-                let prev = Transform::from_matrix(r0);
-                let now = Transform::from_matrix(rel);
-                max_rel_rot = max_rel_rot.max(quat_angle_deg(
-                    prev.rotation.to_array(),
-                    now.rotation.to_array(),
+                world.resource_mut::<Motion>().frame = tick as f32;
+                world
+                    .resource_mut::<Time<()>>()
+                    .advance_by(Duration::from_secs_f32(1.0 / 60.0));
+                schedule.run(&mut world);
+
+                let torso_tf = world_tf(&world, torso);
+                max_torso = max_torso.max(quat_angle_deg(
+                    rest_torso.to_array(),
+                    torso_tf.rotation.to_array(),
                 ));
-                max_rel_pos = max_rel_pos.max((prev.translation - now.translation).length());
-            } else {
-                rel0 = Some(rel);
-            }
-            let arm04_local = world
-                .get::<Transform>(arm04)
-                .expect("arm04 transform")
-                .rotation;
-            match base_arm04 {
-                Some(base) => {
-                    max_arm = max_arm.max(arm04_local.angle_between(base).to_degrees());
+                let inv_torso = torso_tf.rotation.inverse();
+                for (s, (unit06, unit07)) in
+                    [(right_unit06, right_unit07), (left_unit06, left_unit07)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let hilt = world_tf(&world, unit06).translation;
+                    let tip = world_tf(&world, unit07).translation;
+                    let dir = inv_torso * (tip - hilt).normalize_or_zero();
+                    if let Some(d0) = dirs[s] {
+                        max_sweep[s] = max_sweep[s].max(d0.angle_between(dir).to_degrees());
+                    } else {
+                        dirs[s] = Some(dir);
+                    }
+                    let local = world
+                        .get::<Transform>(units01[s])
+                        .expect("unit01 transform")
+                        .rotation;
+                    match base_unit01[s] {
+                        Some(base) => {
+                            max_unit01[s] = max_unit01[s]
+                                .max(quat_angle_deg(base.to_array(), local.to_array()));
+                        }
+                        None => base_unit01[s] = Some(local),
+                    }
                 }
-                None => base_arm04 = Some(arm04_local),
+                let rel = world_tf(&world, left_unit01).to_matrix().inverse()
+                    * world_tf(&world, left_hand).to_matrix();
+                if let Some(r0) = rel0 {
+                    let prev = Transform::from_matrix(r0);
+                    let now = Transform::from_matrix(rel);
+                    max_rel_rot = max_rel_rot.max(quat_angle_deg(
+                        prev.rotation.to_array(),
+                        now.rotation.to_array(),
+                    ));
+                    max_rel_pos = max_rel_pos.max((prev.translation - now.translation).length());
+                } else {
+                    rel0 = Some(rel);
+                }
             }
+            results[side] = (max_sweep[side], max_unit01[side], max_sweep[1 - side]);
+            assert!(
+                max_rel_rot <= 0.5 && max_rel_pos <= 0.005,
+                "side {side}: armhand must stay fixed to armwepunit_01: {max_rel_rot:.3} deg / {max_rel_pos:.5} m"
+            );
+            assert!(
+                max_torso > 20.0,
+                "side {side}: body clip must still twist c_center, got {max_torso:.1} deg"
+            );
         }
-        assert!(
-            max_sweep[0] > 45.0,
-            "Vendetta right blade direction must sweep >45 deg, got {:.1} deg",
-            max_sweep[0]
-        );
-        assert!(
-            max_sweep[1] > 45.0,
-            "Vendetta left blade direction must sweep >45 deg, got {:.1} deg",
-            max_sweep[1]
-        );
-        assert!(
-            max_torso > 45.0,
-            "the body physical clip must twist c_center >45 deg, got {max_torso:.1} deg"
-        );
-        assert!(
-            max_arm < 1.0,
-            "the locked weapon-arm chain must not follow the body clip's arm tracks, got {max_arm:.1} deg"
-        );
-        assert!(
-            max_rel_rot <= 0.5 && max_rel_pos <= 0.005,
-            "armhand must stay fixed to armwepunit_01: {max_rel_rot:.3} deg / {max_rel_pos:.5} m"
-        );
+        for (side, label) in [(0, "right"), (1, "left")] {
+            let (sweep, unit01, other) = results[side];
+            assert!(
+                sweep > 60.0,
+                "Vendetta {label} blade direction must sweep >60 deg in torso space, got {sweep:.1} deg"
+            );
+            assert!(
+                unit01 > 60.0,
+                "Vendetta {label} deployed armwepunit_01 must rotate >60 deg, got {unit01:.1} deg"
+            );
+            assert!(
+                other > 10.0,
+                "Vendetta {label} opposite blade arm must cock back, got {other:.1} deg"
+            );
+        }
     }
 
     /// Hit rows resolve to the disc FX + SE pairs: laser 746/9028/9521, physical blade/pile

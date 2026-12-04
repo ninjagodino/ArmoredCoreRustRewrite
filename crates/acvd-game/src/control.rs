@@ -1186,6 +1186,56 @@ fn read_input(
     }
 }
 
+/// Weapon-arm blade body clip (`0x8284aaf8` action 221). The 360 clip-set table `0x83714048`
+/// row 7 (`am7020` key `(2,2)`) stores acmotion rows 309/311: ground 309/310 (anim 120),
+/// air 311/312 (anim 121), and the down slot reuses 311. The pressed trigger only selects
+/// which blade chain/hit socket is active; the two-side body clip itself is shared.
+fn weapon_arm_blade_clip(
+    hand_idx: usize,
+    air: bool,
+    downward: bool,
+    phase: BladePhase,
+) -> &'static str {
+    let right = hand_idx == 0;
+    match (air, downward, phase) {
+        (_, true, BladePhase::Swing | BladePhase::Recovery) => {
+            if right {
+                "weapon_arm_blade_down_r"
+            } else {
+                "weapon_arm_blade_down_l"
+            }
+        }
+        (true, _, BladePhase::Charge | BladePhase::Dash) => {
+            if right {
+                "weapon_arm_blade_air_charge_r"
+            } else {
+                "weapon_arm_blade_air_charge_l"
+            }
+        }
+        (true, _, BladePhase::Swing | BladePhase::Recovery) => {
+            if right {
+                "weapon_arm_blade_air_swing_r"
+            } else {
+                "weapon_arm_blade_air_swing_l"
+            }
+        }
+        (false, _, BladePhase::Charge | BladePhase::Dash) => {
+            if right {
+                "weapon_arm_blade_charge_r"
+            } else {
+                "weapon_arm_blade_charge_l"
+            }
+        }
+        (false, _, BladePhase::Swing | BladePhase::Recovery) => {
+            if right {
+                "weapon_arm_blade_swing_r"
+            } else {
+                "weapon_arm_blade_swing_l"
+            }
+        }
+    }
+}
+
 /// The state this frame's movement shows, given the one playing.
 fn state(p: &Pilot, input: &InputFrame, motion: &Motion) -> (&'static str, Option<u8>) {
     let moving = input.stick != Vec2::ZERO;
@@ -1198,6 +1248,12 @@ fn state(p: &Pilot, input: &InputFrame, motion: &Motion) -> (&'static str, Optio
     // Melee Blade (`BladeState` `0x83714024`): laser blade rows 100-113, physical/pile rows 293-306.
     if let Some(b) = &p.blade {
         let right = b.launch.hand_idx == 0;
+        if b.launch.body_action == 221 {
+            return (
+                weapon_arm_blade_clip(b.launch.hand_idx, b.air_start, b.downward, b.phase),
+                None,
+            );
+        }
         let phys = b.launch.physical;
         let clip = match (phys, b.air_start, b.downward, b.phase, right) {
             (false, true, true, BladePhase::Swing | BladePhase::Recovery, true) => "blade_down_r",
@@ -1911,6 +1967,61 @@ pub fn pilot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `am7020`'s clip-set row 7 is shared by both triggers, but the game-side selection must
+    /// still resolve a distinct side name and the 360 body rows 309/310/311.
+    #[test]
+    fn weapon_arm_blade_clip_selection_uses_pressed_side_and_air_down() {
+        assert_eq!(
+            weapon_arm_blade_clip(0, false, false, BladePhase::Swing),
+            "weapon_arm_blade_swing_r"
+        );
+        assert_eq!(
+            weapon_arm_blade_clip(1, false, false, BladePhase::Swing),
+            "weapon_arm_blade_swing_l"
+        );
+        assert_ne!(
+            weapon_arm_blade_clip(0, false, false, BladePhase::Swing),
+            weapon_arm_blade_clip(1, false, false, BladePhase::Swing),
+            "left/right triggers must select distinct game-side states"
+        );
+        assert_eq!(
+            weapon_arm_blade_clip(0, false, false, BladePhase::Charge),
+            "weapon_arm_blade_charge_r"
+        );
+        assert_eq!(
+            weapon_arm_blade_clip(0, true, false, BladePhase::Swing),
+            "weapon_arm_blade_air_swing_r"
+        );
+        assert_eq!(
+            weapon_arm_blade_clip(1, false, true, BladePhase::Recovery),
+            "weapon_arm_blade_down_l"
+        );
+        assert_eq!(
+            acvd_data::ac_state("weapon_arm_blade_charge_l", None)
+                .expect("weapon-arm ground charge row")
+                .row,
+            309
+        );
+        assert_eq!(
+            acvd_data::ac_state("weapon_arm_blade_swing_r", None)
+                .expect("weapon-arm ground swing row")
+                .row,
+            310
+        );
+        assert_eq!(
+            acvd_data::ac_state("weapon_arm_blade_air_swing_r", None)
+                .expect("weapon-arm air swing row")
+                .row,
+            312
+        );
+        assert_eq!(
+            acvd_data::ac_state("weapon_arm_blade_down_l", None)
+                .expect("weapon-arm down row")
+                .row,
+            311
+        );
+    }
 
     #[test]
     fn camera_shake_impact_footstep_and_rumble_decay() {

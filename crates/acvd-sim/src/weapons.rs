@@ -2218,6 +2218,10 @@ impl Armament {
     ) -> WeaponOutput {
         let mut out = WeaponOutput::default();
         let want_arm = input.fire_r || input.fire_l;
+        // `am7020` is one cat-10 weapon in `hands[0]`, but the 360 blade actor and hit shape are
+        // selected by the trigger that fired it: left-only presses drive the left blade chain,
+        // right (and both) drive the right chain. The two-side body clip is shared.
+        let weapon_arm_side = usize::from(input.fire_l && !input.fire_r);
         // A weapon-arm design has no bay carousel. Weapon Switch / Bay Swap is a single
         // toggle between "hands active, arm stowed" and "hands racked, arm active".
         let requests = [input.bay_r, input.bay_l];
@@ -2382,7 +2386,7 @@ impl Armament {
                 if want_arm && can {
                     let blade = gun.blade.unwrap_or_default();
                     out.blades.push(BladeLaunch {
-                        hand_idx: 0,
+                        hand_idx: weapon_arm_side,
                         // Built-in weapon arm blade action (`0xdd` = 221), `0x82883370`.
                         body_action: 221,
                         physical: blade.physical,
@@ -4196,6 +4200,56 @@ mod tests {
             state.step(false, false, false, false);
         }
         assert_eq!(state.phase, WeaponArmPhase::Stowed);
+    }
+
+    /// `am7020` is one cat-10 blade in `hands[0]`, but the pressed trigger must select the
+    /// left or right blade actor. The 360 shares the two-side body clip-set row
+    /// (`0x83714048` key `(2,2)`), so only `hand_idx`/`weapon_arm_side` differs.
+    #[test]
+    fn weapon_arm_blade_uses_the_pressed_trigger_side() {
+        use acvd_data::generated::ac_unit::AC_ASSEMBLY_DESIGN_ST_FILES;
+
+        let design = AC_ASSEMBLY_DESIGN_ST_FILES
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.id == 6001)
+            .expect("design 6001")
+            .data;
+        let mut arm = Armament::from_design(&design);
+        arm.weapon_arm_state.phase = WeaponArmPhase::Deployed;
+        let mut en = 1000.0;
+        let mut next = 1;
+        let mut seq = 0;
+        for (fire_l, want_side) in [(false, 0usize), (true, 1usize)] {
+            arm.weapon_arm_state.phase = WeaponArmPhase::Deployed;
+            arm.weapon_arm_gun.cooldown = 0.0;
+            let mut input = idle_input();
+            input.fire_l = fire_l;
+            input.fire_r = !fire_l;
+            let out = arm.step_tick(
+                &input,
+                1,
+                NetId(1),
+                7,
+                Vec3::ZERO,
+                Vec3::NEG_Z,
+                NetId::NONE,
+                None,
+                false,
+                &mut en,
+                &mut next,
+                &mut seq,
+            );
+            assert_eq!(out.blades.len(), 1, "one weapon-arm blade launch");
+            assert_eq!(
+                out.blades[0].hand_idx, want_side,
+                "pressed trigger must select the {want_side} blade side"
+            );
+            assert_eq!(
+                out.blades[0].body_action, 221,
+                "weapon-arm body action 221 (`0xdd`)"
+            );
+        }
     }
 
     /// The authored `a00_004`/`a00_005` lengths differ by part: 290 for am7110..7140, 300 for
