@@ -2918,14 +2918,15 @@ pub fn fire(
                     );
                 }
             }
-            // Hand-blade extension clip (`0x8284b198` action table): charge/dash, swing, and
-            // (hr2810 only) recovery. The arm part's own binder supplies these clips.
+            // Hand-blade extension clips (`tae/ac/weapon/armunit/own<part>.tae` anim 4):
+            // the kind-109 events select `a00_010/011` (hr0150) or `a00_020/021` (hr2810) at
+            // the authored f5/f105 and f0/f120. Drive them from the body blade action clock.
             if let Some(anims) = body.anims.as_mut() {
                 match pilot.blade.as_ref() {
                     Some(blade) if blade.launch.hand_idx == i && blade.launch.body_action == 0 => {
-                        anims.play_hand_blade(hand, blade.phase, frames);
+                        anims.play_hand_blade(hand, blade.anim_timer * 60.0, frames);
                     }
-                    _ => anims.clear_hand_blade(hand),
+                    _ => anims.finish_hand_blade(hand, frames),
                 }
                 if let Some(rig) = anims
                     .rigs
@@ -5856,6 +5857,17 @@ impl Playback {
     }
 }
 
+/// One authored hand-weapon sub-rig clip selection from the weapon's own TAE
+/// (`tae/ac/weapon/armunit/own<part>.tae`, animation 4). The kind-109 event carries the
+/// `a00_<clip>.ani` id in `params[0]`; its start frame is the authored switch tick.
+#[derive(Clone, Copy, Debug)]
+struct BladeCue {
+    /// Start frame on the weapon TAE timeline (60 Hz), from `Event::start_frame`.
+    start: f32,
+    /// Index into `WeaponRig::blade_clips`.
+    role: usize,
+}
+
 struct WeaponRig {
     hand: Hand,
     /// On the rack until a bay shift brings it to the hand.
@@ -5869,10 +5881,17 @@ struct WeaponRig {
     joints: Vec<(Entity, usize)>,
     skeleton: ani::Anim,
     clips: [Option<ani::Anim>; 4],
-    /// Hand-blade extension clips from the part's own `_a.bnd.dcx` (`0x8284b198` action table):
-    /// `hr0150` `a00_010`/`a00_011` (held charge/swing/recovery) or `hr2810`
-    /// `a00_020`/`a00_021`/`a00_022` (held charge/swing/recovery).
+    /// Hand-blade extension clips selected by the weapon's own TAE. `hr0150` anim 4 starts
+    /// `a00_010` at f5 and `a00_011` at f105; `hr2810` starts `a00_020` at f0 and `a00_021`
+    /// at f120. `a00_022` stays available as the third authored clip for binders that select
+    /// it. The fit is by clip id, never by binder entry index.
     blade_clips: [Option<ani::Anim>; 3],
+    /// TAE-proven clip switches. Empty means no authored hand-blade timeline (fallback).
+    blade_cues: Vec<BladeCue>,
+    /// 60 Hz clock on the weapon TAE timeline (blade action start = 0).
+    blade_clock: f32,
+    /// True while the blade action owns this rig; false lets the last clip finish.
+    blade_active: bool,
     /// Active hand-blade extension clip and its frame.
     blade_role: Option<usize>,
     blade_frame: Option<f32>,
@@ -5943,6 +5962,10 @@ struct WeaponArmRig {
     blade_body: bool,
     /// Attack clip frame, advanced from `BladePhase::Swing` entry and held through recovery.
     blade_frame: f32,
+    /// Deployed end pose captured for every weapon-unit joint when the attack starts. The
+    /// `a00_006` static 1-key tracks are the deployed pose; this snapshot guarantees units
+    /// 01..06 stay there even when a clip omits/zeroes a track.
+    blade_base: Vec<Transform>,
     /// 60 Hz accumulator for the Garage View path (sortie uses the sim accumulator).
     accum: f32,
 }
@@ -6029,6 +6052,7 @@ impl WeaponArmRig {
             blade_attack: false,
             blade_body: false,
             blade_frame: 0.0,
+            blade_base: Vec::new(),
             accum: 0.0,
         })
     }
@@ -6324,6 +6348,19 @@ impl WeaponArmRig {
             if entering {
                 self.blade_frame = 0.0;
                 self.frame = 0.0;
+                // Snapshot the authored deployed end pose. `a00_006` only moves the two
+                // `*_armwepunit_07` hinges; units 01..06 must hold this pose for the whole
+                // swing instead of falling back to a fold/bind track.
+                let base_clip = self
+                    .deployed
+                    .as_ref()
+                    .unwrap_or(&self.stowed);
+                let base_frame = self.deployed_end();
+                self.blade_base = self
+                    .joints
+                    .iter()
+                    .map(|&(_, bone)| self.sample_joint_at(base_clip, bone, base_frame))
+                    .collect();
                 self.tae_anim = Some(anim);
                 self.tae_frame = 0.0;
                 self.emit_tae(anim, 0.0, 0.0, len, false);
@@ -6358,7 +6395,11 @@ impl WeaponArmRig {
     }
 
     fn sample_joint(&self, clip: &ani::Anim, bone: usize) -> Transform {
-        let frame = self.frame.clamp(0.0, clip.frames.saturating_sub(1) as f32);
+        self.sample_joint_at(clip, bone, self.frame)
+    }
+
+    fn sample_joint_at(&self, clip: &ani::Anim, bone: usize, frame: f32) -> Transform {
+        let frame = frame.clamp(0.0, clip.frames.saturating_sub(1) as f32);
         let rest = self.skeleton.bones.get(bone).and_then(|b| b.rest.as_ref());
         let track = clip.bones.get(bone).map(|b| &b.track);
         let rotation = track
@@ -6396,9 +6437,52 @@ impl WeaponArmRig {
             .collect()
     }
 
+    /// Transform `apply` writes for a weapon-unit joint during the a00_006 attack: moving
+    /// tracks come from the attack clip, static tracks from the captured deployed-end pose.
+    /// Non-weapon-unit joints stay on the body clip (`None`).
+    fn blade_joint_transform(&self, index: usize, bone: usize) -> Option<Transform> {
+        if !self.blade_attack || !self.is_weapon_unit(bone) {
+            return None;
+        }
+        Some(self.attack.as_ref().map_or_else(
+            || {
+                self.blade_base
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Transform::IDENTITY)
+            },
+            |attack| {
+                let animated = attack
+                    .bones
+                    .get(bone)
+                    .is_some_and(|b| b.track.keys.len() > 1);
+                if animated {
+                    self.sample_joint_at(attack, bone, self.blade_frame)
+                } else {
+                    self.blade_base.get(index).copied().unwrap_or_else(|| {
+                        self.sample_joint_at(attack, bone, self.blade_frame)
+                    })
+                }
+            },
+        ))
+    }
+
     fn apply(&self, posed: &mut Query<(&mut Transform, Option<&Driven>), With<ClipJoint>>) {
         let clip = self.active_clip();
         let stowed = self.phase == WeaponArmPhase::Stowed;
+        if self.blade_attack {
+            // Body action 221 owns `*_armroot`/`*_arm01..hand`; a00_006 owns only the hinge
+            // translation. Static 1-key tracks on units 01..06 use the captured deployed end
+            // pose, never a bind/fold fallback.
+            for (index, &(entity, bone)) in self.joints.iter().enumerate() {
+                if let Some(transform) = self.blade_joint_transform(index, bone) {
+                    if let Ok((mut current, _)) = posed.get_mut(entity) {
+                        *current = transform;
+                    }
+                }
+            }
+            return;
+        }
         for &(entity, bone) in &self.joints {
             // Body action 221's `a00_006` only translates the `*_armwepunit_*` blade hinge.
             // The body clip must keep the main arm chain, or the arms freeze while the torso
@@ -6718,25 +6802,75 @@ impl WeaponAnims {
                 continue;
             }
             // Hand-blade extension clips live beside `a00_000..003` in the hand part's binder.
-            // Milestone A proved the action-221 dispatcher mapping: 150 -> 010/011,
-            // 2810 -> 020/021/022. Load them by entry name so DLC/alternate binders are safe.
-            // Role 0 is held on charge/dash, role 1 is the swing, and (for 2810) role 2 is
-            // recovery; this keeps the extension on the swing instead of extending during charge.
-            let blade_entries: [Option<&str>; 3] = match placement.part {
-                150 => [Some("a00_010.ani"), Some("a00_011.ani"), None],
-                2810 => [
-                    Some("a00_020.ani"),
-                    Some("a00_021.ani"),
-                    Some("a00_022.ani"),
-                ],
-                _ => [None; 3],
-            };
-            let blade_clips = blade_entries.map(|entry| {
-                let entry = entry?;
+            // The 360 selects them from the weapon's own TAE (`tae/ac/weapon/armunit/own<part>.tae`)
+            // animation 4: kind-109 events carry `a00_<clip>.ani` in params[0]. The authored
+            // timeline is f0/f5 charge extension and f105/f120 swing/reelback (hr0150/hr2810),
+            // not a BladePhase -> binder-entry guess.
+            let load_entry = |entry: &str| -> Option<ani::Anim> {
                 let asset = assets.iter().find(|a| a.entry == entry)?;
                 let clip = ani::read(&vfs::open(disc, &asset.path()).ok()?).ok()?;
                 (clip.bones.len() == skeleton.bones.len() && clip.frames > 0).then_some(clip)
-            });
+            };
+            let mut blade_clips: [Option<ani::Anim>; 3] = [None, None, None];
+            let mut blade_cues = Vec::new();
+            let hand_tae = format!("tae/ac/weapon/armunit/own{:06}.tae", placement.part);
+            if let Some(anim) = vfs::open(disc, &hand_tae)
+                .ok()
+                .and_then(|data| tae::read(&data).ok())
+                .and_then(|t| {
+                    t.animation(4).cloned().or_else(|| {
+                        t.animations
+                            .into_iter()
+                            .filter(|a| a.events.iter().any(|e| e.kind == 109))
+                            .max_by_key(|a| {
+                                a.events.iter().filter(|e| e.kind == 109).count()
+                            })
+                    })
+                })
+            {
+                let mut ids: Vec<u32> = Vec::new();
+                for event in anim.events.iter().filter(|e| e.kind == 109) {
+                    let Some(id) = event.param_u32(0) else {
+                        continue;
+                    };
+                    if id >= 100 || blade_clips.iter().filter(|c| c.is_some()).count() >= 3 {
+                        continue;
+                    }
+                    if ids.contains(&id) {
+                        continue;
+                    }
+                    let Some(clip) = load_entry(&format!("a00_{id:03}.ani")) else {
+                        continue;
+                    };
+                    let role = ids.len();
+                    ids.push(id);
+                    blade_clips[role] = Some(clip);
+                    blade_cues.push(BladeCue {
+                        start: event.start_frame as f32,
+                        role,
+                    });
+                }
+            }
+            if blade_cues.is_empty() {
+                // Fallback for alternates without a weapon TAE: the authored `_a` clip ids
+                // proven by the binder names, used only to keep the old presentation alive.
+                let blade_entries: [Option<&str>; 3] = match placement.part {
+                    150 => [Some("a00_010.ani"), Some("a00_011.ani"), None],
+                    2810 => [
+                        Some("a00_020.ani"),
+                        Some("a00_021.ani"),
+                        Some("a00_022.ani"),
+                    ],
+                    _ => [None; 3],
+                };
+                blade_clips = blade_entries.map(|entry| entry.and_then(&load_entry));
+                if blade_clips[0].is_some() {
+                    blade_cues.push(BladeCue { start: 0.0, role: 0 });
+                    if blade_clips[1].is_some() {
+                        blade_cues.push(BladeCue { start: 120.0, role: 1 });
+                    }
+                }
+            }
             let ready = arm
                 || part_field(placement.part as i64, placement.category, "ready_position") != 0.0;
             let built = WeaponRig {
@@ -6749,6 +6883,9 @@ impl WeaponAnims {
                 skeleton: skeleton.clone(),
                 clips: clips.clone(),
                 blade_clips: blade_clips.clone(),
+                blade_cues,
+                blade_clock: 0.0,
+                blade_active: false,
                 blade_role: None,
                 blade_frame: None,
                 blade_applied: None,
@@ -6825,22 +6962,24 @@ impl WeaponAnims {
         }
     }
 
-    /// Plays the hand-blade `_a.bnd.dcx` extension clip (`hr0150` held charge/swing/recovery
-    /// or `hr2810` held charge/swing/recovery) on the weapon in `hand`.
-    fn play_hand_blade(&mut self, hand: Hand, phase: acvd_sim::motion::BladePhase, frames: f32) {
+    /// Plays the hand-blade `_a.bnd.dcx` extension timeline selected by the weapon TAE
+    /// (`hr0150` f5/f105, `hr2810` f0/f120) on the weapon in `hand`.
+    fn play_hand_blade(&mut self, hand: Hand, clock_frames: f32, frames: f32) {
         if let Some(rig) = self
             .rigs
             .iter_mut()
             .find(|r| r.hand == hand && !r.bay && !r.retired)
         {
-            rig.play_blade(phase, frames);
+            rig.play_blade(clock_frames, frames);
         }
     }
 
-    fn clear_hand_blade(&mut self, hand: Hand) {
+    /// Lets the last authored hand-blade clip finish after the body action ends instead of
+    /// cutting it back to the stowed pose.
+    fn finish_hand_blade(&mut self, hand: Hand, frames: f32) {
         for rig in &mut self.rigs {
             if rig.hand == hand {
-                rig.clear_blade();
+                rig.finish_blade(frames);
             }
         }
     }
@@ -7278,68 +7417,66 @@ impl Kick {
 }
 
 impl WeaponRig {
-    /// Hand-blade phase clip: charge (`0`), swing (`1`), recovery (`2`). `Dash` holds the
-    /// charge pose. `hr0150` has two clips, so its swing reuses role 0 and recovery uses 1;
-    /// `hr2810` has all three.
-    fn blade_clip_for(&self, phase: acvd_sim::motion::BladePhase) -> (usize, bool) {
-        let three = self.blade_clips[2].is_some();
-        match phase {
-            acvd_sim::motion::BladePhase::Charge | acvd_sim::motion::BladePhase::Dash => (0, true),
-            acvd_sim::motion::BladePhase::Swing => (if three { 1 } else { 0 }, false),
-            acvd_sim::motion::BladePhase::Recovery => (if three { 2 } else { 1 }, false),
-        }
+    /// Selects the authored hand-blade clip for the current weapon TAE clock. The cue list
+    /// comes from the 360 kind-109 events (params[0] = `a00_<clip>.ani` id): no phase or binder
+    /// entry is inferred.
+    fn update_blade_cue(&mut self) {
+        let Some(cue) = self
+            .blade_cues
+            .iter()
+            .rev()
+            .find(|cue| cue.start <= self.blade_clock + 1e-4)
+            .copied()
+        else {
+            self.blade_role = None;
+            self.blade_frame = None;
+            return;
+        };
+        let Some(clip) = self.blade_clips[cue.role].as_ref() else {
+            self.blade_role = None;
+            self.blade_frame = None;
+            return;
+        };
+        let last = clip.frames.saturating_sub(1) as f32;
+        self.blade_role = Some(cue.role);
+        self.blade_frame = Some((self.blade_clock - cue.start).clamp(0.0, last));
     }
 
-    /// Starts/advances the matching hand-blade extension clip. Called from `weapons::fire`
-    /// while `pilot.blade` owns this hand. Charge/dash freezes the first pose (the pile or
-    /// blade must not extend before the swing); swing and recovery advance at the 360 rate
-    /// of one clip frame per 60 Hz tick (`0x82852408` -> `0x8289a928`). The swing clip is
-    /// allowed to finish before switching to recovery, so its authored extension/reelback
-    /// frames are not cut at the BladeState phase boundary.
-    fn play_blade(&mut self, phase: acvd_sim::motion::BladePhase, frames: f32) {
-        let (mut role, hold) = self.blade_clip_for(phase);
-        if phase == acvd_sim::motion::BladePhase::Recovery {
-            if let Some(current) = self.blade_role {
-                if current != role {
-                    let (cur_frame, cur_last) =
-                        self.blade_clips[current]
-                            .as_ref()
-                            .map_or((0.0, 0.0), |clip| {
-                                (
-                                    self.blade_frame.unwrap_or(0.0),
-                                    clip.frames.saturating_sub(1) as f32,
-                                )
-                            });
-                    if cur_frame < cur_last {
-                        role = current;
-                    }
-                }
-            }
+    /// Starts/advances the authored hand-blade extension timeline. `clock_frames` is the
+    /// body blade action clock (`BladeAction::anim_timer` * 60), so the weapon clip switches
+    /// at the TAE's own frames: hr0150 `a00_010`@f5 -> `a00_011`@f105, hr2810
+    /// `a00_020`@f0 -> `a00_021`@f120. Clips advance at one frame per 60 Hz tick
+    /// (`0x82852408` -> `0x8289a928`) and are never chopped at a BladePhase boundary.
+    fn play_blade(&mut self, clock_frames: f32, _frames: f32) {
+        self.blade_active = true;
+        self.blade_clock = clock_frames;
+        self.update_blade_cue();
+    }
+
+    /// Keeps the last authored clip playing after the body blade action ends, so its
+    /// extension/retraction frames are not cut by `BladeState` ending first. Returns true
+    /// once the weapon sub-rig has finished and the normal stow/deploy pose may resume.
+    fn finish_blade(&mut self, frames: f32) {
+        if !self.blade_active && self.blade_role.is_none() {
+            return;
         }
+        self.blade_active = false;
+        let Some(role) = self.blade_role else { return };
         let Some(clip) = self.blade_clips[role].as_ref() else {
             self.blade_role = None;
             self.blade_frame = None;
             return;
         };
         let last = clip.frames.saturating_sub(1) as f32;
-        if self.blade_role != Some(role) {
-            self.blade_role = Some(role);
-            self.blade_frame = Some(0.0);
-        }
-        if hold {
-            self.blade_frame = Some(0.0);
+        let next = self.blade_frame.unwrap_or(0.0) + frames;
+        if next + 1e-4 >= last {
+            self.blade_role = None;
+            self.blade_frame = None;
         } else {
-            self.blade_frame = Some((self.blade_frame.unwrap_or(0.0) + frames).min(last));
+            self.blade_frame = Some(next);
         }
     }
 
-    fn clear_blade(&mut self) {
-        self.blade_role = None;
-        self.blade_frame = None;
-    }
-
-    /// The clip/frame this rig writes now (a hand-blade extension overrides the weapon's
-    /// normal stow/deploy/fire close).
     fn active(&self) -> Option<(&ani::Anim, f32)> {
         if let (Some(role), Some(frame)) = (self.blade_role, self.blade_frame) {
             if let Some(clip) = self.blade_clips[role].as_ref() {
@@ -9342,6 +9479,7 @@ mod tests {
                 blade_attack: false,
                 blade_body: false,
                 blade_frame: 0.0,
+                blade_base: Vec::new(),
                 accum: 0.0,
             }
         }
@@ -9895,6 +10033,98 @@ mod tests {
             "recovery must not restart or stretch a00_006"
         );
 
+        let _ = wa.sync_state_blade(&state, None, 1.0);
+        assert_eq!(wa.phase, WeaponArmPhase::Deployed);
+        assert_eq!(wa.frame, wa.deployed_end());
+    }
+
+    /// Across the entire 210-tick body swing, `am7020`'s `*_armwepunit_01..06` must stay at
+    /// the authored deployed end pose (a00_001 f59 / a00_006 static tracks) while both
+    /// `*_armwepunit_07` hinges follow a00_006 and hold its 40th frame through recovery.
+    #[test]
+    fn am7020_blade_holds_deployed_units_through_entire_swing() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let Ok(disc) = Disc::open(&vfs::default_disc(&root)) else {
+            return;
+        };
+        let mut anims = weapon_arm_7020_for_test(&disc).expect("am7020 weapon arm rig");
+        let mut wa = anims.weapon_arm.take().expect("weapon_arm rig");
+        let mut state = simw::WeaponArmState::for_part(7020);
+        state.phase = simw::WeaponArmPhase::Deployed;
+        let deployed = wa.deployed.clone().expect("a00_001 deployed clip");
+        let deployed_end = wa.deployed_end();
+        let base: Vec<Transform> = wa
+            .joints
+            .iter()
+            .map(|&(_, bone)| wa.sample_joint_at(&deployed, bone, deployed_end))
+            .collect();
+        let mut unit07_min = f32::INFINITY;
+        let mut unit07_max = f32::NEG_INFINITY;
+        let mut last_frame = 0.0;
+        let mut checked_units = 0;
+        for tick in 0..210 {
+            let phase = if tick < 12 {
+                acvd_sim::motion::BladePhase::Swing
+            } else {
+                acvd_sim::motion::BladePhase::Recovery
+            };
+            let blade = blade_action_221(phase);
+            let _ = wa.sync_state_blade(&state, Some(&blade), 1.0);
+            assert_eq!(wa.phase, WeaponArmPhase::Firing);
+            for (index, &(_, bone)) in wa.joints.iter().enumerate() {
+                let Some(name) = wa
+                    .skeleton
+                    .bones
+                    .get(bone)
+                    .and_then(|b| b.rest.as_ref())
+                    .map(|r| r.name.as_str())
+                else {
+                    continue;
+                };
+                if !name.contains("_armwepunit_") {
+                    continue;
+                }
+                let unit = name
+                    .rsplit('_')
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let got = wa
+                    .blade_joint_transform(index, bone)
+                    .unwrap_or_else(|| panic!("{name} must be owned by a00_006"));
+                if (1..=6).contains(&unit) {
+                    checked_units += 1;
+                    let want = base[index];
+                    assert!(
+                        (got.translation - want.translation).length() <= 1e-4,
+                        "{name} snapped off the deployed pose at tick {tick}: {:?} vs {:?}",
+                        got.translation,
+                        want.translation
+                    );
+                    let rot =
+                        quat_angle_deg(want.rotation.to_array(), got.rotation.to_array());
+                    assert!(
+                        rot <= 0.05,
+                        "{name} rotated off the deployed pose at tick {tick}: {rot:.3} deg"
+                    );
+                } else if unit == 7 {
+                    unit07_min = unit07_min.min(got.translation.z);
+                    unit07_max = unit07_max.max(got.translation.z);
+                }
+            }
+            last_frame = wa.blade_frame;
+        }
+        assert!(checked_units > 0, "am7020 has weapon-unit bones");
+        assert_eq!(
+            last_frame, 39.0,
+            "a00_006 must reach and hold its 40th frame through the body recovery"
+        );
+        assert!(
+            unit07_max - unit07_min > 2.0,
+            "both a00_006 hinges must swing through their 2.7 m translation: {unit07_min}..{unit07_max}"
+        );
         let _ = wa.sync_state_blade(&state, None, 1.0);
         assert_eq!(wa.phase, WeaponArmPhase::Deployed);
         assert_eq!(wa.frame, wa.deployed_end());
@@ -10512,8 +10742,14 @@ mod tests {
         }
     }
 
+    /// The hand-blade sub-rig is selected by the weapon's own TAE, not by a BladePhase ->
+    /// binder-entry guess. `own000150.tae` anim 4 starts `a00_010` at f5 and `a00_011` at
+    /// f105; `own002810.tae` anim 4 starts `a00_020` at f0 and `a00_021` at f120. Both clips
+    /// play to their authored last frame; the first extension is never cut by the 12-tick
+    /// BladeState swing window, and the last retraction is allowed to finish after the body
+    /// action ends.
     #[test]
-    fn hand_blade_clips_play_at_one_frame_per_tick_and_sequence_recovery() {
+    fn hand_blade_clips_follow_authored_tae_cues() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
@@ -10521,93 +10757,126 @@ mod tests {
             return;
         };
         let load = |path: &str| clip_from_disc(&disc, path).expect(path);
-        let make = |skeleton: ani::Anim, clips: [Option<ani::Anim>; 3]| WeaponRig {
-            hand: Hand::Right,
-            bay: false,
-            retired: false,
-            playback: Playback::new(false, [0; 4]),
-            body: false,
-            joints: Vec::new(),
-            skeleton,
-            clips: [None, None, None, None],
-            blade_clips: clips,
-            blade_role: None,
-            blade_frame: None,
-            blade_applied: None,
-            blade_prev: Vec::new(),
-            blade_blend: 1.0,
+        let tae_of = |part: u32| -> Vec<(u32, u32)> {
+            let path = format!("tae/ac/weapon/armunit/own{part:06}.tae");
+            let data = vfs::open(&disc, &path).unwrap_or_else(|e| panic!("{path}: {e:#}"));
+            let tae = tae::read(&data).expect("TAE");
+            let anim = tae.animation(4).expect("weapon anim 4");
+            anim.events
+                .iter()
+                .filter(|e| e.kind == 109)
+                .filter_map(|e| Some((e.start_frame, e.param_u32(0)?)))
+                .collect()
+        };
+        assert_eq!(
+            tae_of(150),
+            vec![(5, 10), (105, 11)],
+            "hr0150 authored extension/retraction cues"
+        );
+        assert_eq!(
+            tae_of(2810),
+            vec![(0, 20), (120, 21)],
+            "hr2810 authored extension/swing cues"
+        );
+
+        let make = |binder: &str, cues: &[(u32, u32)]| -> WeaponRig {
+            let skeleton =
+                load(&format!("model/ac/parts/hand/{binder}/{binder}_a.bnd.dcx|a00_000.ani"));
+            let mut clips: [Option<ani::Anim>; 3] = [None, None, None];
+            let mut blade_cues = Vec::new();
+            let mut ids: Vec<u32> = Vec::new();
+            for &(start, id) in cues {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                    let role = ids.len() - 1;
+                    clips[role] = Some(load(&format!(
+                        "model/ac/parts/hand/{binder}/{binder}_a.bnd.dcx|a00_{id:03}.ani"
+                    )));
+                    blade_cues.push(BladeCue {
+                        start: start as f32,
+                        role,
+                    });
+                }
+            }
+            WeaponRig {
+                hand: Hand::Right,
+                bay: false,
+                retired: false,
+                playback: Playback::new(false, [0; 4]),
+                body: false,
+                joints: Vec::new(),
+                skeleton,
+                clips: [None, None, None, None],
+                blade_clips: clips,
+                blade_cues,
+                blade_clock: 0.0,
+                blade_active: false,
+                blade_role: None,
+                blade_frame: None,
+                blade_applied: None,
+                blade_prev: Vec::new(),
+                blade_blend: 1.0,
+            }
         };
 
-        let skel15 = load("model/ac/parts/hand/hr0150/hr0150_a.bnd.dcx|a00_000.ani");
-        let a10 = load("model/ac/parts/hand/hr0150/hr0150_a.bnd.dcx|a00_010.ani");
-        let a11 = load("model/ac/parts/hand/hr0150/hr0150_a.bnd.dcx|a00_011.ani");
-        let pile_ticks = a10.frames + a11.frames;
-        let mut pile = make(skel15, [Some(a10), Some(a11), None]);
-        pile.play_blade(acvd_sim::motion::BladePhase::Charge, 1.0);
+        let cues15 = tae_of(150);
+        let mut pile = make("hr0150", &cues15);
+        for clock in 1..5 {
+            pile.play_blade(clock as f32, 1.0);
+            assert_eq!(pile.blade_role, None, "hr0150 waits for f5");
+        }
+        pile.play_blade(5.0, 1.0);
         assert_eq!(pile.blade_role, Some(0));
+        assert_eq!(pile.blade_frame, Some(0.0));
+        pile.play_blade(18.0, 1.0);
         assert_eq!(
-            pile.blade_frame,
-            Some(0.0),
-            "charge holds the retracted pile"
+            pile.blade_role,
+            Some(0),
+            "hr0150 must still be extending at BladeState swing end"
         );
-        for _ in 0..14 {
-            pile.play_blade(acvd_sim::motion::BladePhase::Swing, 1.0);
-        }
-        assert_eq!(pile.blade_role, Some(0), "hr0150 swing reuses a00_010");
-        assert_eq!(pile.blade_frame, Some(14.0), "one clip frame per tick");
-        for _ in 0..16 {
-            pile.play_blade(acvd_sim::motion::BladePhase::Swing, 1.0);
-        }
+        pile.play_blade(34.0, 1.0);
         assert_eq!(pile.blade_frame, Some(29.0), "a00_010 reaches frame 29");
-        for _ in 0..30 {
-            pile.play_blade(acvd_sim::motion::BladePhase::Recovery, 1.0);
-        }
-        assert_eq!(pile.blade_role, Some(1), "hr0150 recovery uses a00_011");
+        pile.play_blade(104.0, 1.0);
+        assert_eq!(pile.blade_frame, Some(29.0), "a00_010 holds its last frame");
+        pile.play_blade(105.0, 1.0);
+        assert_eq!(pile.blade_role, Some(1), "a00_011 starts at authored f105");
+        pile.play_blade(134.0, 1.0);
         assert_eq!(pile.blade_frame, Some(29.0), "a00_011 reaches frame 29");
-        assert_eq!(pile_ticks, 60, "hr0150 swing+reelback is 60 ticks / 1.0 s");
+        pile.finish_blade(1.0);
+        assert_eq!(pile.blade_role, None, "the finished pile returns to normal");
 
-        let skel28 = load("model/ac/parts/hand/hr2810/hr2810_a.bnd.dcx|a00_000.ani");
-        let a20 = load("model/ac/parts/hand/hr2810/hr2810_a.bnd.dcx|a00_020.ani");
-        let a21 = load("model/ac/parts/hand/hr2810/hr2810_a.bnd.dcx|a00_021.ani");
-        let a22 = load("model/ac/parts/hand/hr2810/hr2810_a.bnd.dcx|a00_022.ani");
-        let blade_ticks = a21.frames + a22.frames;
-        let mut blade = make(skel28, [Some(a20), Some(a21), Some(a22)]);
-        blade.play_blade(acvd_sim::motion::BladePhase::Charge, 1.0);
-        assert_eq!(blade.blade_role, Some(0));
+        let cues28 = tae_of(2810);
+        let mut blade = make("hr2810", &cues28);
+        blade.play_blade(1.0, 1.0);
+        assert_eq!(blade.blade_role, Some(0), "a00_020 starts at f0");
+        blade.play_blade(13.0, 1.0);
+        assert_eq!(blade.blade_frame, Some(13.0), "a00_020 reaches frame 13");
+        blade.play_blade(18.0, 1.0);
+        assert_eq!(
+            blade.blade_role,
+            Some(0),
+            "a00_020 must not be chopped into a00_021 at BladeState swing end"
+        );
+        blade.play_blade(119.0, 1.0);
         assert_eq!(
             blade.blade_frame,
-            Some(0.0),
-            "charge does not extend the blade"
+            Some(13.0),
+            "a00_020 holds its authored extension pose"
         );
-        for _ in 0..14 {
-            blade.play_blade(acvd_sim::motion::BladePhase::Swing, 1.0);
-        }
-        assert_eq!(blade.blade_role, Some(1), "hr2810 swing plays a00_021");
-        assert_eq!(blade.blade_frame, Some(14.0), "one clip frame per tick");
-        for _ in 0..106 {
-            blade.play_blade(acvd_sim::motion::BladePhase::Swing, 1.0);
-        }
+        blade.play_blade(120.0, 1.0);
+        assert_eq!(blade.blade_role, Some(1), "a00_021 starts at authored f120");
+        blade.play_blade(239.0, 1.0);
+        assert_eq!(blade.blade_frame, Some(119.0), "a00_021 reaches frame 119");
+        blade.finish_blade(1.0);
         assert_eq!(
-            blade.blade_frame,
-            Some(119.0),
-            "a00_021 reaches its f105-120 extension at 1.0x"
-        );
-        for _ in 0..45 {
-            blade.play_blade(acvd_sim::motion::BladePhase::Recovery, 1.0);
-        }
-        assert_eq!(blade.blade_role, Some(2), "hr2810 recovery plays a00_022");
-        assert_eq!(
-            blade.blade_frame,
-            Some(44.0),
-            "a00_022 reaches its last frame"
+            blade.blade_role,
+            None,
+            "a00_021 is allowed to finish after the body action ends"
         );
         assert_eq!(
-            blade_ticks, 165,
-            "hr2810 swing+reelback is 165 ticks / 2.75 s"
-        );
-        assert!(
-            (blade_ticks as f32 / 60.0 - 2.75).abs() < 1e-6,
-            "hr2810 swing+reelback is 2.75 s"
+            load("model/ac/parts/hand/hr2810/hr2810_a.bnd.dcx|a00_022.ani").frames,
+            45,
+            "a00_022 remains the authored third-stage/retraction clip"
         );
     }
 
