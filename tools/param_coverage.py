@@ -52,6 +52,35 @@ def basename(path):
     return norm(path).rsplit("/", 1)[-1]
 
 
+def row_bodies(body):
+    """Yield every `data: Type { ... }` body, single-line or pretty-printed."""
+    pos = 0
+    while True:
+        match = re.search(r"data:\s*\w+\s*\{", body[pos:])
+        if not match:
+            return
+        start = pos + match.end()
+        depth, i, quote, escape = 1, start, False, False
+        while i < len(body) and depth:
+            c = body[i]
+            if quote:
+                if escape:
+                    escape = False
+                elif c == "\\":
+                    escape = True
+                elif c == '"':
+                    quote = False
+            elif c == '"':
+                quote = True
+            elif c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            i += 1
+        yield body[start:i - 1]
+        pos = i
+
+
 def parse_generated(gen_dir):
     structs, rows, tables, paramdefs = {}, defaultdict(list), defaultdict(set), {}
     for path in sorted(gen_dir.glob("*.rs")):
@@ -65,10 +94,8 @@ def parse_generated(gen_dir):
             if found:
                 paramdefs.setdefault(name, found[-1])
         for typ, body in TABLE_RE.findall(text):
-            for line in body.splitlines():
-                match = ROW_RE.search(line)
-                if match:
-                    rows[typ].append({k: v.strip() for k, v in VALUE_RE.findall(match.group(1))})
+            for data in row_bodies(body):
+                rows[typ].append({k: v.strip() for k, v in VALUE_RE.findall(data)})
         for typ, body in FILES_RE.findall(text):
             tables[typ].update(PAIR_RE.findall(body))
     return structs, rows, tables, paramdefs

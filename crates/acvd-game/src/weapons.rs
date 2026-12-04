@@ -1062,6 +1062,10 @@ pub struct Fx {
     pub after_accel: i32,
     /// `acweaponsfxparam.delete_sfx_id` (missile detonation fallback VFX).
     pub delete_fx: i32,
+    /// `acweaponsfxparam.charge_sfx_id` (`+0x0c`): muzzle FFX while a charge weapon holds.
+    pub charge_sfx_id: i32,
+    /// `acweaponsfxparam.charged_sfx_id` (`+0x0e`): muzzle FFX when the charge completes.
+    pub charged_sfx_id: i32,
     /// `bullethitsfxparam` row for this weapon's `hit_sfx_type`; its per-surface pairs are
     /// selected by the 360 map-hit switch `0x829ee2c8`.
     pub hit_row: Option<&'static BullethitParamSt>,
@@ -2966,6 +2970,7 @@ pub fn fire(
             stance_ready
         };
         let action = gun.step_trigger(want[i], can, clip_ready, frames);
+        let charged_before = gun.charged_played;
         if let Some(cue) = gun.tick_charged_cue() {
             sound::shot_ranged(
                 &mut commands,
@@ -2975,6 +2980,12 @@ pub fn fire(
                 origin,
                 gun.se_range_type,
             );
+        }
+        if !charged_before && gun.charged_played && gun.fx.charged_sfx_id > 0 {
+            commands.spawn((
+                Sfx::new(gun.fx.charged_sfx_id),
+                Transform::from_translation(origin),
+            ));
         }
         if matches!(
             action,
@@ -2993,6 +3004,12 @@ pub fn fire(
                         gun.charge_se,
                         origin,
                     );
+                }
+                if gun.fx.charge_sfx_id > 0 {
+                    commands.spawn((
+                        Sfx::new(gun.fx.charge_sfx_id),
+                        Transform::from_translation(origin),
+                    ));
                 }
                 continue;
             }
@@ -3640,6 +3657,12 @@ pub fn step_overed_weapon(
                         ac_tf.translation,
                         ow.spec.gun.se_range_type,
                     );
+                }
+                if ow.spec.gun.fx.charged_sfx_id > 0 {
+                    commands.spawn((
+                        Sfx::new(ow.spec.gun.fx.charged_sfx_id),
+                        Transform::from_translation(ac_tf.translation),
+                    ));
                 }
                 info!(
                     "OW {} CHARGE COMPLETE — release trigger to unleash!",
@@ -5394,6 +5417,8 @@ fn enemy_fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
         hit_hi: hit_sfx.map_or(0, |d| d.ac_hi_damage.into()),
         after_accel: row.after_accel_follow_sfx_id.into(),
         delete_fx: row.delete_sfx_id.into(),
+        charge_sfx_id: row.charge_sfx_id.into(),
+        charged_sfx_id: row.charged_sfx_id.into(),
         hit_row: hit_sfx,
     };
     (fx, hit_se)
@@ -5594,6 +5619,8 @@ fn fx_and_hit_se_for(hit_id: u32) -> (Fx, HitSe) {
         hit_hi: hit_sfx.map_or(0, |d| d.ac_hi_damage.into()),
         after_accel: row.after_accel_follow_sfx_id.into(),
         delete_fx: row.delete_sfx_id.into(),
+        charge_sfx_id: row.charge_sfx_id.into(),
+        charged_sfx_id: row.charged_sfx_id.into(),
         hit_row: hit_sfx,
     };
     (fx, hit_se)
@@ -8849,6 +8876,18 @@ mod tests {
             "ballistic rifle must populate cartridge_sfx_id (got {})",
             rifle.fx.cartridge
         );
+    }
+
+    #[test]
+    fn charge_and_charged_fx_come_from_weaponsfxparam() {
+        // `WEAPONSFX_PARAM_ST` +0x0c/+0x0e (`0x829c1438` ParamFile 0x14 row fetch): laser
+        // rifle 51410 carries charge FFX 1705, sniper cannon 5140 carries charged FFX 4222.
+        let (laser, _) = fx_and_hit_se_for(51410);
+        assert_eq!(laser.charge_sfx_id, 1705);
+        assert_eq!(laser.charged_sfx_id, 0);
+        let (cannon, _) = enemy_fx_and_hit_se_for(5140);
+        assert_eq!(cannon.charge_sfx_id, 0);
+        assert_eq!(cannon.charged_sfx_id, 4222);
     }
 
     #[test]

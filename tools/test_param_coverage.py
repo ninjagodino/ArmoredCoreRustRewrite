@@ -232,5 +232,35 @@ class SyncSymbolsTest(unittest.TestCase):
             self.assertIn("not reachable", run.stderr)
 
 
+    def test_multiline_generated_rows_are_parsed(self):
+        text = '''\
+pub struct MultiRowSt {
+    pub a: f32,
+    pub b: u8,
+}
+pub static PARAM_MULTI_BIN: &[Row<MultiRowSt>] = &[
+    Row {
+        id: 1,
+        name: "x",
+        data: MultiRowSt {
+            a: 1.5,
+            b: 2,
+        },
+    },
+];
+pub static MULTI_ST_FILES: &[(&str, &[Row<MultiRowSt>])] = &[
+    ("param/multi.bin", PARAM_MULTI_BIN),
+];
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = Path(tmp) / "generated"
+            generated.mkdir()
+            (generated / "multi.rs").write_text(text, encoding="utf-8")
+            _, rows, tables, _ = pc.parse_generated(generated)
+        self.assertEqual(len(rows["MultiRowSt"]), 1)
+        self.assertEqual(rows["MultiRowSt"][0]["a"], "1.5")
+        self.assertIn("param/multi.bin", tables["MultiRowSt"])
+
+
 if __name__ == "__main__":
     unittest.main()
