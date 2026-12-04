@@ -26,8 +26,17 @@ per-swing count reaches the limit. Wired as `BladeSpec`/`BladeLaunch::max_map_hi
 second prop); 2 sim + 1 game tests. `DecayDiffsibility` +0x18 / `DecayPenetrability` +0x1c are `dead`: the blade 
 damage terminal `0x828a9a08` -> `0x828742d8` -> `0x82874190` -> `0x827d0858` reads only the hit-record type byte and 
 +4 power/+8 recoil (no +0xc/+0x10 read), and the `0x828a3138` 0x34-byte wrapper copy is the weapon-sub damage record 
-built by `0x8247eea8` -> `0x829c1220`, not the bulletblade spread/penetration columns. `weapons/bullets` is now 17 
-unwired (213 wired, 28 deferred, 8 dead).
+built by `0x8247eea8` -> `0x829c1220`, not the bulletblade spread/penetration columns. Batch 19 closed 
+`BulletLaunchEnemySt` (3 name columns): `param/enemy/bullet/bulletlaunchenemy.bin` rows are the 
+`ENEMY_GENERATE_PARAM.ene_bullet_id` targets (6000..6200 plus sentry 8000+); the Gene spawn path `0x8295bce8` reads 
+BehaviorName +0x20 / ModelName +0x30 / LogicName +0x40, formats the entity name `%s_Gene` (`0x820b615c`) from 
+ModelName, and passes all three through `0x829952e8` -> `0x829947f0` -> `0x8294ec30`, which stores name +0x44, 
+behavior +0x150, model +0x290 and logic +0x3c0 in the spawn record (the normal generator `0x82994018` builds the same 
+request; `0x8294eae8` -> `0x82992428` executes it). Wired as `acvd-sim::weapons::LaunchEnemySpec`/`LaunchEnemySpawn` 
+(`spawn_name` = `<model>_Gene`, `model_asset`/`anim_binder` matching the `model_ene:\%s\%s` builder `0x82b4dc80`, 
+`logic_script` = `script/enemy/<logic>.lc`, empty logic = default) + `launch_enemy_spec_from_bullet`; every 
+BehaviorName is validated against `EnemyCommonSt.behavior_name`. 3 sim tests. `weapons/bullets` is now 14 
+unwired (216 wired, 28 deferred, 8 dead); next `--next` is `ArmAimCollate` (2).
 
 Rough priority order; reorder freely.
 

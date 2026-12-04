@@ -13,10 +13,11 @@
 use acvd_data::generated::ac_unit::AcAssemblyDesignSt;
 use acvd_data::generated::ai::AiacWeaponChipParameter;
 use acvd_data::generated::bullet::{
-    BulletGlueSt, BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN, BULLET_BULLETENERGY_BIN,
-    BULLET_BULLETEXPLOSION_BIN, BULLET_BULLETGLUE_BIN, BULLET_BULLETMISSILE_BIN,
-    BULLET_BULLETRIGID_BIN, BULLET_BULLETSTATUSERROR_BIN, PARAM_BULLETHITSEPARAM_BIN,
-    PARAM_BULLETHITSFXPARAM_BIN,
+    BulletGlueSt, BulletLaunchEnemySt, BULLET_BULLETARISE_BIN, BULLET_BULLETBLADE_BIN,
+    BULLET_BULLETENERGY_BIN, BULLET_BULLETEXPLOSION_BIN, BULLET_BULLETGLUE_BIN,
+    BULLET_BULLETMISSILE_BIN, BULLET_BULLETRIGID_BIN, BULLET_BULLETSTATUSERROR_BIN,
+    PARAM_BULLETHITSEPARAM_BIN, PARAM_BULLETHITSFXPARAM_BIN,
+    PARAM_ENEMY_BULLET_BULLETLAUNCHENEMY_BIN,
 };
 use acvd_data::generated::ctrl::AcCtrlParam;
 use acvd_data::generated::enemy::EnemyWeaponSt;
@@ -708,6 +709,90 @@ impl Glue {
 /// Resolves the glue controller spec for a `BULLET__GLUE_ST` row id.
 pub fn glue_spec_from_bullet(id: u32) -> Option<GlueSpec> {
     find(BULLET_BULLETGLUE_BIN, id).map(|row| GlueSpec::from_row(&row.data))
+}
+
+/// `BULLET_LAUNCH_ENEMY_ST` (`param/def/bulletlaunchenemy.def`, row size 0x50) reduced to
+/// the three name columns that define the spawned Gene/launched enemy.
+///
+/// 360 chain: the enemy generator (`ENEMY_GENERATE_PARAM.ene_bullet_id` rows 6000..6200)
+/// and the Gene launch path `0x8295bce8` read the row at `owner +0x58 + 0x20`; the three
+/// consecutive 16-byte strings are `BehaviorName` (+0x20), `ModelName` (+0x30) and
+/// `LogicName` (+0x40). `0x8295bce8` formats the entity name with `%s_Gene`
+/// (`0x820b615c`) from `ModelName`, then calls the enemy spawn request `0x829952e8` ->
+/// `0x829947f0` -> `0x8294ec30`, which copies them into the spawn record: name +0x44,
+/// behavior +0x150, model +0x290 and logic +0x3c0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaunchEnemySpec {
+    /// `BehaviorName` (+0x20): enemy behavior class name, one of the
+    /// `EnemyCommonSt.behavior_name` tags (`auto`, `atk-mt`, `def-mt`, ...).
+    pub behavior_name: &'static str,
+    /// `ModelName` (+0x30): enemy model stem (`e1040`, `e0010`, ...); also feeds the
+    /// `%s_Gene` entity name and the `model_ene:<model>/<model>` binder paths.
+    pub model_name: &'static str,
+    /// `LogicName` (+0x40): AI logic script stem (`e0010`, `e0030_gene`, `ch8_e1040`, ...);
+    /// empty on the sentry `sg-*` rows, which keep the default logic.
+    pub logic_name: &'static str,
+}
+
+impl LaunchEnemySpec {
+    pub fn from_row(row: &BulletLaunchEnemySt) -> Self {
+        Self {
+            behavior_name: row.behavior_name,
+            model_name: row.model_name,
+            logic_name: row.logic_name,
+        }
+    }
+
+    /// Entity name built by `0x8295bce8` (`0x820b615c` `%s_Gene`) from `ModelName`.
+    pub fn spawn_name(&self) -> String {
+        format!("{}_Gene", self.model_name)
+    }
+
+    /// Main FLVER binder (`ModelName` -> `model/ene/<m>/<m>_m.bnd.dcx|<m>.flv`). The 360
+    /// model cache builds the same `model_ene:\%s\%s` path in `0x82b4dc80`/`0x82306400`.
+    pub fn model_asset(&self) -> String {
+        format!("model/ene/{m}/{m}_m.bnd.dcx|{m}.flv", m = self.model_name)
+    }
+
+    /// Animation binder (`model/ene/<m>/<m>_a.bnd.dcx`), the sibling of [`Self::model_asset`].
+    pub fn anim_binder(&self) -> String {
+        format!("model/ene/{m}/{m}_a.bnd.dcx", m = self.model_name)
+    }
+
+    /// AI logic script (`LogicName` -> `script/enemy/<logic>.lc`); on the disc
+    /// `script/enemy/e0030_gene.lc` and `script/enemy/e0210_gene.lc` are the shipped stems.
+    /// Empty `LogicName` keeps the enemy's default script (`None`).
+    pub fn logic_script(&self) -> Option<String> {
+        (!self.logic_name.is_empty()).then(|| format!("script/enemy/{}.lc", self.logic_name))
+    }
+
+    /// One enemy-create request, matching the strings `0x8294ec30` copies into the spawn
+    /// record (`name` +0x44, `behavior` +0x150, `model` +0x290, `logic` +0x3c0).
+    pub fn spawn_request(&self) -> LaunchEnemySpawn {
+        LaunchEnemySpawn {
+            spawn_name: self.spawn_name(),
+            behavior_name: self.behavior_name,
+            model_name: self.model_name,
+            logic_name: self.logic_name,
+        }
+    }
+}
+
+/// The name/behavior/model/logic tuple the 360 enemy spawn record carries for a launched
+/// enemy (`0x8294ec30`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchEnemySpawn {
+    /// Entity name from `%s_Gene` (`0x820b615c`).
+    pub spawn_name: String,
+    pub behavior_name: &'static str,
+    pub model_name: &'static str,
+    pub logic_name: &'static str,
+}
+
+/// Resolves the launched-enemy spec for a `BULLET_LAUNCH_ENEMY_ST` row id.
+pub fn launch_enemy_spec_from_bullet(id: u32) -> Option<LaunchEnemySpec> {
+    find(PARAM_ENEMY_BULLET_BULLETLAUNCHENEMY_BIN, id)
+        .map(|row| LaunchEnemySpec::from_row(&row.data))
 }
 
 /// `ENEMY_WEAPON_ST` (`param/def/enemyweapon.def`, row size 0x44) reduced to the columns the
@@ -3562,7 +3647,7 @@ mod tests {
     use super::*;
     use crate::stats;
     use acvd_data::find;
-    use acvd_data::generated::enemy::ENEMY_ENEMYWEAPON_BIN;
+    use acvd_data::generated::enemy::{ENEMY_ENEMYCOMMON_BIN, ENEMY_ENEMYWEAPON_BIN};
 
     #[test]
     fn weapon_sound_cues_match_the_360_row() {
@@ -4449,6 +4534,89 @@ mod tests {
         let blast = impact_blast_from_bullet(wire.id).expect("explosion row");
         assert!(blast.wire_through);
         assert_eq!(blast.collision_filter(), 0x2010_0004);
+    }
+
+    // `0x8295bce8` Gene launch path: the `BULLET_LAUNCH_ENEMY_ST` row at owner +0x58+0x20
+    // supplies BehaviorName (+0x20), ModelName (+0x30) and LogicName (+0x40); the entity
+    // name is `%s_Gene` (`0x820b615c`) from ModelName and the three strings reach the enemy
+    // spawn request (`0x829952e8` -> `0x829947f0` -> `0x8294ec30`, +0x150/+0x290/+0x3c0).
+    #[test]
+    fn launch_enemy_spec_reads_the_three_name_columns() {
+        // 6000 `射出敵：e1040_自律（小）`.
+        let gene = launch_enemy_spec_from_bullet(6000).expect("launch-enemy row 6000");
+        assert_eq!(gene.behavior_name, "auto");
+        assert_eq!(gene.model_name, "e1040");
+        assert_eq!(gene.logic_name, "e1040_gene");
+        assert_eq!(gene.spawn_name(), "e1040_Gene");
+        assert_eq!(
+            gene.model_asset(),
+            "model/ene/e1040/e1040_m.bnd.dcx|e1040.flv"
+        );
+        assert_eq!(gene.anim_binder(), "model/ene/e1040/e1040_a.bnd.dcx");
+        assert_eq!(
+            gene.logic_script().as_deref(),
+            Some("script/enemy/e1040_gene.lc")
+        );
+        assert_eq!(
+            gene.spawn_request(),
+            LaunchEnemySpawn {
+                spawn_name: "e1040_Gene".into(),
+                behavior_name: "auto",
+                model_name: "e1040",
+                logic_name: "e1040_gene",
+            }
+        );
+
+        // 6010 `増援敵：e0010_ATKMT` uses the ATK-MT behavior and the e0010 AI logic.
+        let mt = launch_enemy_spec_from_bullet(6010).expect("launch-enemy row 6010");
+        assert_eq!(
+            (mt.behavior_name, mt.model_name, mt.logic_name),
+            ("atk-mt", "e0010", "e0010")
+        );
+        assert_eq!(mt.logic_script().as_deref(), Some("script/enemy/e0010.lc"));
+
+        // 8000 `セントリーガン ガトリング１` has an empty LogicName -> default logic.
+        let sentry = launch_enemy_spec_from_bullet(8000).expect("launch-enemy row 8000");
+        assert_eq!(
+            (sentry.behavior_name, sentry.model_name),
+            ("sg-gat1", "e8000")
+        );
+        assert_eq!(sentry.logic_name, "");
+        assert_eq!(sentry.logic_script(), None);
+        assert_eq!(sentry.spawn_name(), "e8000_Gene");
+    }
+
+    // Every launch-enemy BehaviorName is a real `EnemyCommonSt.behavior_name` tag: the 360
+    // spawn request stores it at +0x150 and the enemy behavior factory selects the class by
+    // that tag (the normal enemy generator builds the same request in `0x82994018`).
+    #[test]
+    fn launch_enemy_behavior_names_are_enemy_common_tags() {
+        use std::collections::BTreeSet;
+        let tags: BTreeSet<&str> = ENEMY_ENEMYCOMMON_BIN
+            .iter()
+            .map(|row| row.data.behavior_name)
+            .collect();
+        for row in PARAM_ENEMY_BULLET_BULLETLAUNCHENEMY_BIN {
+            assert!(
+                tags.contains(row.data.behavior_name),
+                "row {} behavior {:?} not in enemycommon",
+                row.id,
+                row.data.behavior_name
+            );
+        }
+    }
+
+    // The launch-enemy model stems resolve to the shipped enemy binder/FLVER and animation
+    // binders; the 360 model cache builds the same `model_ene:\%s\%s` path at `0x82b4dc80`
+    // and `0x82306400`.
+    #[test]
+    fn launch_enemy_models_resolve_the_enemy_binders() {
+        let gene = launch_enemy_spec_from_bullet(6000).expect("launch-enemy row 6000");
+        let mesh = acvd_data::assets_in("model/ene/e1040/e1040_m.bnd.dcx");
+        assert!(mesh.iter().any(|a| a.name == "e1040.flv"));
+        assert!(!acvd_data::assets_in(&gene.anim_binder()).is_empty());
+        let sentry = launch_enemy_spec_from_bullet(8000).expect("launch-enemy row 8000");
+        assert!(!acvd_data::assets_in(&sentry.anim_binder()).is_empty());
     }
 
     // `0x828e7f38` glue controller / `0x828e8848` state dispatch. The four formerly-UNWIRED
