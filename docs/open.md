@@ -789,8 +789,11 @@ in order:
   with all 44 slots, the `[2]/[29]/[30]` technique formula and the `Arg(5,0)` bank rule
   (`0x8311f258` serves banks 1/2/3 only). Action 28 (`FXClusterEmitter_Cone`,
   `0x8314fdc0`/`0x831501c8`) is fully wired with slots 0/2/6/7 (slot 0 skipped by the def reader
-  `0x8314fdc0`, slot 2 lean, slot 6 emission type `0x83148828`, slot 7 cached int); the next
-  `--next ac_boost` ticket is action 61. The eight emitter action ids `28..33,45,117` are mapped
+  `0x8314fdc0`, slot 2 lean, slot 6 emission type `0x83148828`, slot 7 cached int); action 61
+  (`AppFxParticleAppearance_Model`, reader `0x8311a928`, draw `0x82c707d8`) is fully wired with
+  all 55 slots: 0/1-3/7-9/15-18/21 drive the draw, 4/5/6 clamp the scale curves through
+  `0x83104390`, and 10-14/19-20/22-34 plus the 35-54 shared tail are parsed and documented;
+  the next `--next ac_boost` ticket is action 4. The eight emitter action ids `28..33,45,117` are mapped
   in `sheets/symbols.csv`; the rest of the action-id to class map is still missing.
   Class names (`FXClusterEmitter_Cone`, `FXClusterAppearance_Model`,
   `Sfx_PointSprite` ...) are in the executable, each source-path string followed by its

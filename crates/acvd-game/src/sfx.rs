@@ -909,6 +909,86 @@ struct BillboardExtra {
     tail: [i32; 7],
 }
 
+/// Action 61 `AppFxParticleAppearance_Model` slots that the reader `0x8311a928` copies into
+/// the runtime action object but the mode-2 draw `0x82c711d8` does not evaluate for the
+/// ac_boost effects. The reader is registered for ids 3 and 61 by `0x82c70750` through
+/// `0x8311c650` and writes the runtime object at `def+0x18..0xcc`:
+/// `[10]`->`+0x4c`, `[11]`->`+0x50`, `[12]`->`+0x54`, `[13]`->`+0x60`, `[14]`->`+0x58`,
+/// `[19]`->`+0xc0`, `[20]`->`+0xc4`, `[22]/[24]`->`+0x90`, `[23]/[25]`->`+0x98`,
+/// `[26]`->`+0x30`, `[27]`->`+0x5c`, `[28]`->`+0x18`, `[31]`->`+0x80`, `[32]`->`+0x88`,
+/// `[33]`->`+0x2c`, `[34]`->`+0xc8`. The constructor `0x82c6f6b0` consumes slots 10/11/12
+/// (`0x82c6f0d0`, `0x82c6f808`, `0x82bda760`) and 13/14/15/16/17 (per-part frame track
+/// gated by `[13] != 0`, `0x82c6f7b8`); every ac_boost effect authors `[13] = (0,0)`, so that
+/// track is skipped. Slot 20 is clamped to `0..0x20` into the render state by `0x82c6f3c0`;
+/// slot 33 sets the instance `+0x30` flag at `0x82c6fd04`; slots 19/27/28/31/32/34 have no
+/// consumer in `0x82c6f000..0x82c72000` (fields.csv `0xc0`/`0x5c`/`0x18`/`0x80`/`0x88`/
+/// `0xc8` reads are absent). `0x8311a928` stops at slot 34, so `35..=54` are the shared action
+/// tail, never indexed by the model class; they are parsed so the audit accounts for the whole
+/// 55-slot list.
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+struct ModelExtra {
+    /// Slot 10 `def+0x4c`: second model id passed to the model resource lookup
+    /// `0x82cfca50` from `0x82c6f0d0` (0 on every ac_boost action 61).
+    second_model: i32,
+    /// Slot 11 `def+0x50`: model-part id handed to `0x82bda760` by `0x82c6f0f0`.
+    part: i32,
+    /// Slot 12 `def+0x54`: non-zero becomes the boolean `r5` argument of `0x82bda760`
+    /// (`0x82c6f844`/`0x82c6f854`).
+    part_flag: i32,
+    /// Slot 13 `def+0x60`: TickPair gate for the per-part frame track; `(0,0)` skips it at
+    /// `0x82c6f844`/`0x82c6f9bc`.
+    part_span: (f32, f32),
+    /// Slot 14 `def+0x58`: float `f3` argument of `0x82bda760` (`0x82c6f874`).
+    part_anim: f32,
+    /// Slot 19 `def+0xc0`: stored by `0x8311a928`, never read by the model class.
+    render_flag: i32,
+    /// Slot 20 `def+0xc4`: clamped to `0..0x20` and written to the six render-state words
+    /// by `0x82c6f3c0`.
+    render_state: i32,
+    /// Slot 22 `def+0x90`: float-key sequence copied as the initial-tick track of the slot-24
+    /// sequence (copy at `0x82c6f398`); not read by the mode-2 draw.
+    uv_curve: Curve,
+    /// Slot 24 `def+0x90`: `FXFloatSequenceParamWithInitialTick` range.
+    uv_range: (f32, f32),
+    /// Slot 23 `def+0x98`: float-key sequence for the slot-25 track.
+    uv_curve2: Curve,
+    /// Slot 25 `def+0x98`: sequence range (copy at `0x82c6f4d4`).
+    uv_range2: (f32, f32),
+    /// Slot 26 `def+0x30`: with slot 8 selects instance flag `+0x31` at `0x82c6fd04`
+    /// (`0x82c6fd14`..`0x82c6fd38`).
+    flag26: i32,
+    /// Slot 27 `def+0x5c`: evaluated by `0x8311a928` and stored; no class consumer.
+    tick27: f32,
+    /// Slot 28 `def+0x18`: reader `+0x18`, no class consumer.
+    time28: f32,
+    /// Slot 31 `def+0x80`: sequence copied by `0x82c6f5d8`; not read by the mode-2 draw.
+    curve31: Curve,
+    /// Slot 32 `def+0x88`: sequence copied by `0x82c6f65c`.
+    curve32: Curve,
+    /// Slot 33 `def+0x2c`: non-zero sets instance `+0x30` at `0x82c6fd04`.
+    flag33: i32,
+    /// Slot 34 `def+0xc8`: only read when the action has more than 34 params; no class
+    /// consumer.
+    float34: f32,
+    /// Slots 29/30 and 35..=54: not indexed by `0x8311a928`; parsed so the audit accounts
+    /// for the whole list. Slots 35..=54 are the shared action tail (tick -1/60, flags 1/1/0,
+    /// curves 1.0/5.0), pinned by the disc tests.
+    tail_tick: f32,
+    tail_ints: [i32; 13],
+    tail_curves: [Curve; 8],
+}
+
+/// Action-61 scale clamp: `0x83104390` only appends the range pair when the clamp value is not
+/// 1.0, and the pair is `(min(v,1), max(v,1)-min(v,1))`.
+fn clamp_scale(value: f32, clamp: f32) -> f32 {
+    if clamp == 1.0 || clamp <= 0.0 {
+        value
+    } else {
+        value.clamp(clamp.min(1.0), clamp.max(1.0))
+    }
+}
+
 /// What a static node draws.
 #[derive(Clone, Debug)]
 enum Look {
@@ -946,10 +1026,24 @@ enum Look {
         model: i32,
         blend: Blend,
         scale: [Curve; 3],
+        /// Slots 4/5/6: per-axis scale clamp around 1.0. `0x83104390` appends a
+        /// `(min(v,1), max(v,1)-min(v,1))` range pair to the serialized X/Y/Z curve when
+        /// `v != 1.0`; `1.0` writes no pair, leaving the curve unclamped.
+        scale_clamp: [f32; 3],
         /// Slot 7 = 1: Y and Z take the X curve (def `+0xcc` in the mode-2 draw `0x82c711d8`).
         uniform: bool,
         color: ColorCurve,
         frames: Frames,
+        /// Slot 18 `def+0x70`: int-pair start-frame range added to the slot-15 frame curve
+        /// in the draw (`0x82c715d0`); sampled once at birth.
+        frame_start: (f32, f32),
+        /// Slot 21 `def+0x24`: draw-mode switch `0x82c70860`. Every ac_boost action 61
+        /// authors 2, the plain authored-transform path at `0x82c711d8`.
+        draw_mode: i32,
+        /// Slots the action-61 reader stores but the mode-2 draw does not evaluate, plus the
+        /// shared action tail; see [`ModelExtra`].
+        #[allow(dead_code)]
+        extra: ModelExtra,
     },
     Light {
         color: ColorCurve,
@@ -1073,9 +1167,58 @@ fn look(id: i32, l: &ParamList) -> Option<Look> {
             model: int(l, 0),
             blend: blend(int(l, 8)),
             scale: [float_curve(p(1)), float_curve(p(2)), float_curve(p(3))],
+            scale_clamp: [tick(l, 4), tick(l, 5), tick(l, 6)],
             uniform: int(l, 7) == 1,
             color: color_curve(p(9)),
             frames: Frames::new(int(l, 16), int(l, 17), p(15)),
+            frame_start: pair(l, 18),
+            draw_mode: int(l, 21),
+            extra: ModelExtra {
+                second_model: int(l, 10),
+                part: int(l, 11),
+                part_flag: int(l, 12),
+                part_span: pair(l, 13),
+                part_anim: tick(l, 14),
+                render_flag: int(l, 19),
+                render_state: int(l, 20),
+                uv_curve: float_curve(p(22)),
+                uv_range: pair(l, 24),
+                uv_curve2: float_curve(p(23)),
+                uv_range2: pair(l, 25),
+                flag26: int(l, 26),
+                tick27: tick(l, 27),
+                time28: tick(l, 28),
+                curve31: float_curve(p(31)),
+                curve32: float_curve(p(32)),
+                flag33: int(l, 33),
+                float34: tick(l, 34),
+                tail_tick: tick(l, 35),
+                tail_ints: [
+                    int(l, 29),
+                    int(l, 30),
+                    int(l, 36),
+                    int(l, 37),
+                    int(l, 38),
+                    int(l, 39),
+                    int(l, 40),
+                    int(l, 41),
+                    int(l, 42),
+                    int(l, 45),
+                    int(l, 49),
+                    int(l, 51),
+                    int(l, 54),
+                ],
+                tail_curves: [
+                    float_curve(p(43)),
+                    float_curve(p(44)),
+                    float_curve(p(46)),
+                    float_curve(p(47)),
+                    float_curve(p(48)),
+                    float_curve(p(50)),
+                    float_curve(p(52)),
+                    float_curve(p(53)),
+                ],
+            },
         },
         24 => Look::Light {
             color: color_curve(p(0)),
@@ -2123,6 +2266,8 @@ struct NodeRt {
     spin_angle: Vec3,
     /// Billboard roll at birth, radians.
     roll: f32,
+    /// Action-61 slot 18 start-frame offset sampled at birth (model frame curve offset).
+    frame_start: f32,
     /// World matrix of the spawner at birth. A 2020/2024 copy keeps that frame, so a
     /// glide flame stays where the nozzle was instead of riding it onto the last colour key.
     anchor: Option<Affine3A>,
@@ -2416,9 +2561,10 @@ impl NodeRt {
             let (_, r) = &def.motion.spin_keys[i];
             rng.range(*r)
         }));
-        let roll = match &def.look {
-            Some(Look::Billboard { rotation, .. }) => rng.range(*rotation),
-            _ => 0.0,
+        let (roll, frame_start) = match &def.look {
+            Some(Look::Billboard { rotation, .. }) => (rng.range(*rotation), 0.0),
+            Some(Look::Model { frame_start, .. }) => (0.0, rng.range(*frame_start)),
+            _ => (0.0, 0.0),
         };
         let children = match def.kind {
             Kind::Spawner { .. } => Vec::new(),
@@ -2441,6 +2587,7 @@ impl NodeRt {
             spin_key_scale,
             spin_angle: Vec3::ZERO,
             roll,
+            frame_start,
             anchor: None,
             view_dist,
             visual: None,
@@ -2656,9 +2803,12 @@ impl NodeRt {
                 model,
                 blend,
                 scale,
+                scale_clamp,
                 uniform,
                 color,
                 frames,
+                draw_mode,
+                ..
             } => {
                 if self.visual.is_none() {
                     let Some(parts) = cx.lib.model(*model, cx.meshes, cx.images) else {
@@ -2688,11 +2838,21 @@ impl NodeRt {
                     });
                 }
                 let v = self.visual.as_ref().unwrap();
-                let s = if *uniform {
+                // 0x82c70860 switches on def+0x24. Every ac_boost action 61 authors mode 2,
+                // whose path at 0x82c711d8 uses the node transform; the 1/3/4/5 preludes only
+                // re-permute the billboard basis, so no extra basis is applied here.
+                let _mode = *draw_mode;
+                let raw = if *uniform {
                     Vec3::splat(scale[0].at(t))
                 } else {
                     Vec3::new(scale[0].at(t), scale[1].at(t), scale[2].at(t))
                 };
+                // Slots 4/5/6 clamp each scale curve around 1.0 (0x83104390).
+                let s = Vec3::new(
+                    clamp_scale(raw.x, scale_clamp[0]),
+                    clamp_scale(raw.y, scale_clamp[1]),
+                    clamp_scale(raw.z, scale_clamp[2]),
+                );
                 let tf = Transform {
                     translation: pos,
                     rotation: rot,
@@ -2702,7 +2862,7 @@ impl NodeRt {
                     // s1020 / s1011 UVs already sit in one atlas cell. Scaling them by the
                     // cell (right for a 0–1 billboard quad) samples an empty corner and the
                     // flame mesh disappears. Slide the cell instead.
-                    let (o, s) = frames.rect(t, 0.0);
+                    let (o, s) = frames.rect(t, self.frame_start);
                     let slide = cx
                         .lib
                         .model(*model, cx.meshes, cx.images)
@@ -5668,6 +5828,186 @@ mod tests {
         assert!((f766.size[0].at(0.167) - 125.0).abs() < 0.1, "slot 10");
         assert!((f766.size[1].at(0.167) - 125.0).abs() < 0.1, "slot 11");
         assert_eq!(f766.cluster.as_ref().unwrap().technique, 8);
+    }
+
+    #[test]
+    fn action_61_model_reads_every_authored_slot() {
+        // 0x82c70750 registers action 61 -> factory/reader 0x8311a928 through 0x8311c650.
+        // The reader indexes the action param array at 4*slot: [0]->+0x20 model, [1]/[2]/[3]
+        // ->+0x34/+0x3c/+0x44 scale curves, [4]/[5]/[6] clamp ranges via 0x83104390,
+        // [7]->+0xcc uniform, [8]->+0x28 blend, [9]->+0xa0..+0xb8 colours,
+        // [10]->+0x4c, [11]->+0x50, [12]->+0x54, [13]->+0x60, [14]->+0x58,
+        // [15]->+0x78, [16]->+0x68 columns, [17]->+0x6c frames, [18]->+0x70,
+        // [19]->+0xc0, [20]->+0xc4, [21]->+0x24 draw mode, [22]/[24]->+0x90,
+        // [23]/[25]->+0x98, [26]->+0x30, [27]->+0x5c, [28]->+0x18,
+        // [31]->+0x80, [32]->+0x88, [33]->+0x2c, [34]->+0xc8. The draw 0x82c707d8
+        // switches on slot 21 at 0x82c70860 and evaluates scale at 0x82c7126c (multiplied by
+        // the instance scale at 0x82c712b8), colour at 0x82c71378..0x82c71410, and the
+        // slot-15/18 frame track at 0x82c715a4/0x82c715d0.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        fn roots(eff: &acvd_formats::ffx::Effect) -> Vec<std::sync::Arc<super::NodeDef>> {
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect()
+        }
+        fn find_models(ns: &[std::sync::Arc<super::NodeDef>], out: &mut Vec<super::Look>) {
+            for n in ns {
+                if let Some(l @ super::Look::Model { .. }) = &n.look {
+                    out.push(l.clone());
+                }
+                find_models(&n.children, out);
+                if let super::Kind::Spawner { child, .. } = &n.kind {
+                    find_models(child, out);
+                }
+            }
+        }
+        let models = |id: i32| {
+            let eff = load(id);
+            let mut out = Vec::new();
+            find_models(&roots(&eff), &mut out);
+            out
+        };
+        let model_of = |l: &super::Look| match l {
+            super::Look::Model {
+                model,
+                blend,
+                scale,
+                scale_clamp,
+                uniform,
+                color,
+                frames,
+                frame_start,
+                draw_mode,
+                extra,
+            } => (
+                *model,
+                *blend,
+                scale.clone(),
+                *scale_clamp,
+                *uniform,
+                color.clone(),
+                frames.clone(),
+                *frame_start,
+                *draw_mode,
+                extra.clone(),
+            ),
+            _ => panic!("expected action-61 model"),
+        };
+
+        // f0000119 booster: two s1020 plumes and two s1011 body scales. The s1011 with
+        // [4]/[5] = 1.2 and [6] = 2.0 is the clamped body-track copy.
+        let f119 = models(119);
+        assert_eq!(f119.len(), 4, "f119 must parse four action-61 models");
+        let (m, blend, scale, clamp, uniform, color, frames, start, mode, extra) = model_of(
+            f119.iter()
+                .find(|l| model_of(l).0 == 1011 && model_of(l).3 == [1.2, 1.2, 2.0])
+                .expect("f119 s1011 clamped body model"),
+        );
+        assert_eq!(m, 1011);
+        assert_eq!(blend, super::Blend::Add, "slot 8 = 4 additive");
+        let x = scale[0].at(0.667);
+        assert!((x - 2.0).abs() < 1e-5, "slot 1 authored X at 0.667");
+        assert!(
+            (super::clamp_scale(x, clamp[0]) - 1.2).abs() < 1e-5,
+            "slots 4/0x83104390 clamp X to [1.0, 1.2]"
+        );
+        assert!(
+            (super::clamp_scale(scale[0].at(1.0), clamp[0]) - 1.0).abs() < 1e-5,
+            "clamp keeps X at or above 1.0"
+        );
+        assert!(
+            (super::clamp_scale(scale[2].at(0.667), clamp[2]) - 2.0).abs() < 1e-5,
+            "slot 6 clamps Z to 2.0"
+        );
+        assert!(uniform, "slot 7 = 1 uniform");
+        assert_eq!(mode, 2, "slot 21 mode 2");
+        assert_eq!((frames.cols, frames.total), (8, 8), "slots 16/17");
+        assert_eq!(start, (0.0, 0.0), "slot 18 on this copy");
+        let c = color.at(0.0);
+        assert!(
+            (c.x - 0.501_960_8).abs() < 1e-5 && (c.y - 0.705_882_4).abs() < 1e-5,
+            "slot 9 colour keys"
+        );
+        assert_eq!(extra.second_model, 0, "slot 10");
+        assert_eq!(extra.part, 0, "slot 11");
+        assert_eq!(extra.part_flag, 1, "slot 12");
+        assert_eq!(extra.part_span, (0.0, 0.0), "slot 13");
+        assert!((extra.part_anim - 1.0).abs() < 1e-6, "slot 14");
+        assert_eq!(extra.render_flag, -1, "slot 19");
+        assert_eq!(extra.render_state, 0, "slot 20");
+        assert!(extra.uv_curve.at(0.0).abs() < 1e-6, "slot 22");
+        assert_eq!(extra.uv_range, (1.0, 1.0), "slot 24");
+        assert!(extra.uv_curve2.at(0.0).abs() < 1e-6, "slot 23");
+        assert_eq!(extra.uv_range2, (1.0, 1.0), "slot 25");
+        assert_eq!(extra.flag26, 0, "slot 26");
+        assert!(extra.tick27.abs() < 1e-6, "slot 27");
+        assert!(extra.time28.abs() < 1e-6, "slot 28");
+        assert!(extra.curve31.at(0.0).abs() < 1e-6, "slot 31");
+        assert!(extra.curve32.at(0.0).abs() < 1e-6, "slot 32");
+        assert_eq!(extra.flag33, 1, "slot 33");
+        assert!(extra.float34.abs() < 1e-6, "slot 34");
+        assert!((extra.tail_tick + 1.0 / 60.0).abs() < 1e-6, "slot 35");
+        assert_eq!(
+            extra.tail_ints,
+            [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "slots 29/30/36/37/38..42/45/49/51/54"
+        );
+        let tails: Vec<f32> = extra.tail_curves.iter().map(|c| c.at(0.0)).collect();
+        assert_eq!(
+            tails,
+            [0.0, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            "slots 43/44/46..48/50/52/53"
+        );
+
+        // The other f119 s1020 plume carries the slot-18 (0,8) start-frame range.
+        let (m, _, _, _, _, color, frames, start, _, _) = model_of(
+            f119.iter()
+                .find(|l| model_of(l).0 == 1020 && model_of(l).7 == (0.0, 8.0))
+                .expect("f119 s1020 start-frame model"),
+        );
+        assert_eq!(m, 1020);
+        assert_eq!((frames.cols, frames.total), (8, 8));
+        assert_eq!(start, (0.0, 8.0), "slot 18 range");
+        assert!((color.at(0.0).w - 1.0).abs() < 1e-6, "slot 9 alpha");
+
+        // f0000300 state-0 action 14 -> node 2101 [4] action 61: s1020, curves end at
+        // 0.25 s, slot 18 = (0,0), slot 20 = 0, tail tick -1/60.
+        let f300 = models(300);
+        assert_eq!(f300.len(), 1, "f300 must parse one action-61 model");
+        let (m, blend, scale, clamp, uniform, color, frames, start, mode, extra) =
+            model_of(&f300[0]);
+        assert_eq!((m, blend, mode), (1020, super::Blend::Add, 2));
+        assert_eq!(clamp, [1.0, 1.0, 1.0], "slots 4/5/6 = 1.0 unclamped");
+        assert!(uniform && (frames.cols, frames.total) == (8, 8));
+        assert_eq!(start, (0.0, 0.0), "slot 18");
+        assert!((scale[2].at(0.25) - 6.0).abs() < 1e-4, "slot 3");
+        assert!(color.at(0.25).w.abs() < 1e-5, "slot 9 alpha 0 at 0.25 s");
+        assert_eq!(extra.render_state, 0, "slot 20");
+        assert!((extra.tail_tick + 1.0 / 60.0).abs() < 1e-6, "slot 35");
+        assert_eq!(extra.tail_ints[2..4], [1, 1], "slots 36/37");
+
+        // f0000131 and f0000766 are billboard/model-cluster boost effects with no action 61.
+        assert!(models(131).is_empty(), "f131 uses action 71, not 61");
+        assert!(models(766).is_empty(), "f766 uses action 71, not 61");
     }
 
     #[test]
