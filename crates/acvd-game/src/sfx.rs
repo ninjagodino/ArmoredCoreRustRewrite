@@ -1587,6 +1587,28 @@ impl EmissionBasis {
     }
 }
 
+/// Action-4 (`0x83123748`) is a spawner action, not a particle emitter: node `2020`/`2024`
+/// stores it at slot `[9]` and the handler spawns `count` copies of the node's child effect at
+/// random orientations. Slot `[1]` is the cone angle in degrees, slot `[2]` biases the
+/// `atan2` tilt, slot `[3]` is the copy count and slot `[4]` selects the orientation mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpawnScatter {
+    /// Slot `[0]`: the authored `Arg(group, index)`. `0x83123748` never indexes it; bank 5 is
+    /// null through `0x8311f258`, so it carries no spawner state.
+    spawner: (i32, i32),
+    /// Slot `[2]`: `atan2` denominator bias used at `0x83123988`..`0x831239ac`.
+    yaw: f32,
+    /// Slot `[3]`: spawn loop count (`0x83123844` decrements it to zero; `<= 0` spawns none).
+    count: u32,
+    /// Slot `[4]`: orientation switch at `0x83123e54`: `0` random, `1` +45 deg X,
+    /// `2` -45 deg X, `3` identity.
+    mode: i32,
+    /// Slots `[5]`/`[6]`: the handler never indexes them (it reads only `[1]`..`[4]`); retained
+    /// so the authored tail is visible to tests and the coverage audit.
+    #[allow(dead_code)]
+    tail: (i32, i32),
+}
+
 /// Where particles start: shape, spread angle, speed, size multipliers, and emitter tint curve.
 #[derive(Clone, Debug)]
 struct Emitter {
@@ -1613,6 +1635,8 @@ struct Emitter {
     /// authored value is not lost.
     serialized: i32,
     color: ColorCurve,
+    /// Action 4 (`0x83123748`) spawner scatter; `None` for the cluster emitters.
+    spawn: Option<SpawnScatter>,
 }
 
 impl Emitter {
@@ -1633,6 +1657,7 @@ impl Emitter {
                 emission: EmissionBasis::from_int(int(l, 6)),
                 serialized: int(l, 7),
                 color: color_curve(p(l, 9)),
+                spawn: None,
             },
             Some((30, l)) => Self {
                 shape: EmitterShape::Circle {
@@ -1650,6 +1675,7 @@ impl Emitter {
                 emission: EmissionBasis::Emitter,
                 serialized: 0,
                 color: color_curve(p(l, 12)),
+                spawn: None,
             },
             Some((31, l)) => Self {
                 shape: EmitterShape::Sphere {
@@ -1667,6 +1693,7 @@ impl Emitter {
                 emission: EmissionBasis::Emitter,
                 serialized: 0,
                 color: color_curve(p(l, 11)),
+                spawn: None,
             },
             Some((117, l)) => Self {
                 shape: EmitterShape::Cone,
@@ -1682,11 +1709,26 @@ impl Emitter {
                 emission: EmissionBasis::Emitter,
                 serialized: 0,
                 color: color_curve(p(l, 14)),
+                spawn: None,
             },
-            Some((4, l)) => Self {
-                angle: float_curve(p(l, 1)).at(0.0),
-                ..Self::read(None)
-            },
+            Some((4, l)) => {
+                // 0x83123748 evaluates params [1]..[4] only: slot 0 (Arg(5,0)), slot 5 and
+                // slot 6 are never indexed by the handler. Slot 1 is the cone angle in
+                // degrees, slot 2 the atan2 tilt bias, slot 3 the spawn count and slot 4
+                // the orientation mode. Node 2020/2024 stores this action at slot [9].
+                let mut e = Self::read(None);
+                let spawner = arg(l, 0);
+                e.spawner = spawner;
+                e.angle = float_curve(p(l, 1)).at(0.0);
+                e.spawn = Some(SpawnScatter {
+                    spawner,
+                    yaw: float_curve(p(l, 2)).at(0.0),
+                    count: int(l, 3).max(0) as u32,
+                    mode: int(l, 4),
+                    tail: (int(l, 5), int(l, 6)),
+                });
+                e
+            }
             _ => {
                 let one = || Spread::Curve(Curve::constant(1.0), 0.0);
                 Self {
@@ -1699,6 +1741,7 @@ impl Emitter {
                     emission: EmissionBasis::Emitter,
                     serialized: 0,
                     color: color_curve(None),
+                    spawn: None,
                 }
             }
         }
@@ -1853,12 +1896,14 @@ impl Motion {
 enum Kind {
     Static,
     /// Spawns `count` copies of `child` every `interval` (once when zero), `emissions` times
-    /// (negative never stops), each turned into a random direction of the cone `angle`.
+    /// (negative never stops). Action 4 (`0x83123748`) supplies the count and the random
+    /// orientation; nodes without it fall back to node slot `[7]` and a plain cone.
     Spawner {
         count: u32,
         emissions: i32,
         interval: f32,
         angle: f32,
+        scatter: Option<SpawnScatter>,
         child: Vec<Arc<NodeDef>>,
     },
     Cluster(Arc<ClusterDef>),
@@ -1968,14 +2013,18 @@ fn node(id: i32, l: &ParamList) -> Option<NodeDef> {
         2020 | 2024 => {
             (n.life, n.delay) = (tick(l, 0), tick(l, 4));
             n.stop_on_stop = int(l, 1) != 0;
-            let angle = Emitter::read(action(l, 9)).angle;
+            let emitter = Emitter::read(action(l, 9));
+            let scatter = emitter.spawn;
             // f0000120's 2020 ([5] 3, [6] 1/6 s, [7] 1) keeps exactly three s1020 copies per
             // nozzle, born about 0.18 s apart, and spawns no more (`private/xenia/glide_scale.jsonl`).
+            // Action 4's slot [3] is the 360 spawn loop count (`0x83123844`), so it wins when
+            // present; node [7] is only the fallback for the 505 spawner nodes without action 4.
             n.kind = Kind::Spawner {
-                count: int(l, 7).max(1) as u32,
+                count: scatter.map_or(int(l, 7).max(1) as u32, |s| s.count),
                 emissions: int(l, 5),
                 interval: tick(l, 6),
-                angle,
+                angle: emitter.angle,
+                scatter,
                 child: children(l, 8),
             };
             let (xf, motion) = transform_pair(l, [10, 11]);
@@ -2004,13 +2053,15 @@ fn node(id: i32, l: &ParamList) -> Option<NodeDef> {
             // TickPair spawner (`0x83190b70`): e.g. f0001404 walk-dust rock debris.
             (n.life, n.delay) = (pair(l, 9).0, tick(l, 7));
             n.stop_on_stop = int(l, 11) != 0;
-            let angle = Emitter::read(action(l, 1)).angle;
+            let emitter = Emitter::read(action(l, 1));
+            let scatter = emitter.spawn;
             let emis = pair(l, 6);
             n.kind = Kind::Spawner {
-                count: int(l, 10).max(1) as u32,
+                count: scatter.map_or(int(l, 10).max(1) as u32, |s| s.count),
                 emissions: ((emis.0 + emis.1) * 0.5).round() as i32,
                 interval: pair(l, 8).0,
-                angle,
+                angle: emitter.angle,
+                scatter,
                 child: children(l, 0),
             };
             let (xf, motion) = transform_pair(l, [2, 3]);
@@ -2122,6 +2173,7 @@ fn sparks(l: &ParamList) -> ClusterDef {
             emission: EmissionBasis::Emitter,
             serialized: 0,
             color: color_curve(None),
+            spawn: None,
         },
         look: ParticleLook {
             shape: Shape::Quad {
@@ -2210,6 +2262,32 @@ impl Rng {
         };
         let dir = self.cone(spread.max(0.0));
         Quat::from_rotation_x(centre.to_radians()) * dir
+    }
+
+    /// Action-4 spawn orientation (`0x83123748`). Slot `[1]` is scaled by the
+    /// `atan2(slot2, 1 + slot2)` tilt at `0x83123988..0x831239ac`, then converted to radians
+    /// (`0x820277c8` = 1/57.2958); the uniform azimuth is `0x831239bc..0x83123a18`. Mode `[4]`
+    /// is the switch at `0x83123e54`: `3` = identity, `1`/`2` compose the fixed pi/4 matrices
+    /// built from `0x8216f288` (5*pi/4) and `0x8216f280` (3*pi/4) at `0x83123b84`/`0x83123cf4`.
+    fn spawn_turn(&mut self, angle: f32, s: SpawnScatter) -> Quat {
+        if s.mode == 3 {
+            return Quat::IDENTITY;
+        }
+        let r = self.next();
+        let denom = if s.yaw > 0.0 { 1.0 - s.yaw } else { 1.0 + s.yaw };
+        let at = (r - 1.0).atan2(denom);
+        let frac = if s.yaw > 0.0 { 1.0 - at } else { at };
+        let tilt = frac * angle * (PI / 180.0);
+        let mut q = Quat::IDENTITY;
+        if tilt != 0.0 {
+            let az = self.next() * TAU - PI;
+            q = Quat::from_rotation_z(az) * Quat::from_rotation_x(tilt);
+        }
+        match s.mode {
+            1 => q * Quat::from_rotation_x(PI / 4.0),
+            2 => q * Quat::from_rotation_x(-PI / 4.0),
+            _ => q,
+        }
     }
 }
 
@@ -2660,6 +2738,7 @@ impl NodeRt {
                 emissions,
                 interval,
                 angle,
+                scatter,
                 child,
             } => {
                 let can_spawn = own && (*emissions < 0 || self.emissions < (*emissions).max(1));
@@ -2669,7 +2748,12 @@ impl NodeRt {
                         self.emissions += 1;
                         for _ in 0..*count {
                             for c in child {
-                                let turn = Quat::from_rotation_arc(Vec3::Z, rng.cone(*angle));
+                                let turn = match scatter {
+                                    Some(s) => rng.spawn_turn(*angle, *s),
+                                    None => {
+                                        Quat::from_rotation_arc(Vec3::Z, rng.cone(*angle))
+                                    }
+                                };
                                 let mut born = NodeRt::new(c.clone(), rng, turn, self.view_dist);
                                 if born.life < 0.0 {
                                     born.life = look_span(&born.def).max(1.0 / 60.0);
@@ -4331,6 +4415,7 @@ fn preview(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::f32::consts::PI;
 
     use acvd_data::find;
     use acvd_data::generated::sfx::{PARAM_ENVSFXPARAM_BIN, PARAM_MAPSFXPARAM_BIN};
@@ -5538,6 +5623,289 @@ mod tests {
         let z = bevy::prelude::Vec3::Z;
         let r90 = bevy::prelude::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) * z;
         assert!(super::EmissionBasis::RotateX90.apply(z).distance(r90) < 1e-6);
+    }
+
+    #[test]
+    fn action_4_spawner_reads_every_authored_slot() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let roots = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            let eff = acvd_formats::ffx::read(&bytes).expect("parse ffx");
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect::<Vec<_>>()
+        };
+        fn collect(
+            list: &[std::sync::Arc<super::NodeDef>],
+            out: &mut Vec<(u32, f32, Option<super::SpawnScatter>)>,
+        ) {
+            for n in list {
+                if let super::Kind::Spawner {
+                    count,
+                    angle,
+                    scatter,
+                    child,
+                    ..
+                } = &n.kind
+                {
+                    out.push((*count, *angle, *scatter));
+                    collect(child, out);
+                }
+                collect(&n.children, out);
+            }
+        }
+        let spawners = |id: i32| {
+            let mut out = Vec::new();
+            collect(&roots(id), &mut out);
+            out
+        };
+
+        // 0x83123748: slot [0] Arg(5,0) is never indexed, [1] is the degrees cone, [2] the
+        // atan2 bias, [3] the spawn count, [4] the orientation mode, [5]/[6] are never read.
+        let f119 = spawners(119);
+        assert_eq!(f119.len(), 2, "f0000119 has two action-4 2020 nodes");
+        for (count, angle, scatter) in &f119 {
+            let s = scatter.expect("f0000119 action 4");
+            assert_eq!(s.spawner, (5, 0), "slot 0 is the null bank-5 Arg");
+            assert_eq!(*count, 1, "slot 3 = 1");
+            assert_eq!(s.count, 1, "action-4 count is the Spawner count");
+            assert!((angle - 0.5).abs() < 1e-6, "slot 1 = 0.5 deg");
+            assert_eq!(s.yaw, 0.0, "slot 2 = 0");
+            assert_eq!(s.mode, 0, "slot 4 = 0");
+            assert_eq!(s.tail.0, 0, "slot 5 = 0");
+        }
+        let mut tails = f119
+            .iter()
+            .map(|(_, _, s)| s.unwrap().tail.1)
+            .collect::<Vec<_>>();
+        tails.sort_unstable();
+        assert_eq!(tails, vec![0, 1], "slot 6 authored 0/1, never indexed");
+
+        let f300 = spawners(120);
+        assert_eq!(f300.len(), 2, "f0000120 action-4 2020/2024");
+        assert!(f300
+            .iter()
+            .all(|(c, a, s)| *c == 1 && (a - 0.5).abs() < 1e-6 && s.unwrap().mode == 0));
+
+        let f304 = spawners(304);
+        assert!(
+            f304.iter()
+                .all(|(_, a, s)| (a - 22.5).abs() < 1e-6 && s.unwrap().count == 1),
+            "f0000304 slot 1 = 22.5 deg"
+        );
+
+        // f0000009's 2024 authors slot 3 = 10 while node [7] is 1: the action-4 loop count is
+        // the real copy count. Its nested 2020 keeps 45/75 degree cones.
+        let f9 = spawners(9);
+        let mut counts = f9.iter().map(|(c, _, _)| *c).collect::<Vec<_>>();
+        counts.sort_unstable();
+        assert_eq!(counts, vec![1, 10], "f0000009 action-4 counts");
+        let mut angles = f9.iter().map(|(_, a, _)| *a).collect::<Vec<_>>();
+        angles.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(angles, vec![45.0, 75.0], "f0000009 action-4 angles");
+        assert!(f9
+            .iter()
+            .any(|(c, a, s)| *c == 10 && *a == 45.0 && s.unwrap().count == 10));
+
+        // f0000010 mode 1 with the authored -0.25 yaw bias; f0004037 mode 3 (identity).
+        let f10 = spawners(10);
+        assert!(f10.iter().any(|(c, a, s)| {
+            let s = s.unwrap();
+            *c == 1 && *a == 75.0 && s.yaw == 0.0 && s.mode == 0
+        }));
+        assert!(f10.iter().any(|(c, a, s)| {
+            let s = s.unwrap();
+            *c == 1 && *a == 75.0 && (s.yaw + 0.25).abs() < 1e-6 && s.mode == 1
+        }));
+        let f4037 = spawners(4037);
+        assert!(f4037
+            .iter()
+            .any(|(c, a, s)| *c == 1 && *a == 7.5 && s.unwrap().mode == 3));
+
+        // f0000131/f0000766 have action-28 cones but no action-4 spawner: the fallback path.
+        assert!(spawners(131).iter().all(|(_, _, s)| s.is_none()));
+        assert!(spawners(766).iter().all(|(_, _, s)| s.is_none()));
+    }
+
+    #[test]
+    fn action_4_spawn_count_and_orientation_reach_terminal_state() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f0000009.ffx", super::EFFECTS))
+            .expect("f0000009 ffx entry");
+        let eff = acvd_formats::ffx::read(&bytes).expect("parse f0000009");
+        let roots: Vec<_> = eff
+            .states
+            .first()
+            .into_iter()
+            .flat_map(|s| &s.actions)
+            .flat_map(|a| super::nodes(&a.params))
+            .collect();
+        fn find_spawner<'a>(
+            list: &'a [std::sync::Arc<super::NodeDef>],
+            want: u32,
+        ) -> Option<&'a std::sync::Arc<super::NodeDef>> {
+            for n in list {
+                if matches!(&n.kind, super::Kind::Spawner { scatter: Some(s), .. } if s.count == want)
+                {
+                    return Some(n);
+                }
+                if let super::Kind::Spawner { child, .. } = &n.kind {
+                    if let Some(found) = find_spawner(child, want) {
+                        return Some(found);
+                    }
+                }
+                if let Some(found) = find_spawner(&n.children, want) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let def = find_spawner(&roots, 10)
+            .expect("f0000009 2024 action-4 count 10")
+            .clone();
+        let child_count = match &def.kind {
+            super::Kind::Spawner { child, .. } => child.len(),
+            _ => 0,
+        };
+        assert!(child_count > 0);
+
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(Assets::<bevy::prelude::Mesh>::default());
+        world.insert_resource(Assets::<StandardMaterial>::default());
+        world.insert_resource(Assets::<Image>::default());
+        let mut lib = super::Library {
+            disc: disc.clone(),
+            effects: HashMap::new(),
+            textures: HashMap::new(),
+            models: HashMap::new(),
+            shared_materials: HashMap::new(),
+            packs: acvd_render::Packs::default(),
+            quad: world
+                .resource_mut::<Assets<bevy::prelude::Mesh>>()
+                .add(bevy::prelude::Rectangle::new(1.0, 1.0)),
+            haze: world
+                .resource_mut::<Assets<bevy::prelude::Mesh>>()
+                .add(bevy::prelude::Rectangle::new(1.0, 1.0)),
+            dot: world.resource_mut::<Assets<Image>>().add(Image::default()),
+            seed: 0x2545_f491,
+        };
+        let mut meshes = world
+            .remove_resource::<Assets<bevy::prelude::Mesh>>()
+            .unwrap();
+        let mut materials = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
+        let mut images = world.remove_resource::<Assets<Image>>().unwrap();
+        let owner = world.spawn_empty().id();
+        let mut commands = world.commands();
+        let mut cx = super::Cx {
+            commands: &mut commands,
+            lib: &mut lib,
+            meshes: &mut meshes,
+            materials: &mut materials,
+            images: &mut images,
+            intensity: 1.0,
+            camera: bevy::prelude::Vec3::ZERO,
+            camera_rot: bevy::prelude::Quat::IDENTITY,
+            wind: bevy::prelude::Vec3::ZERO,
+            owner,
+            moves: Vec::new(),
+            haze: Vec::new(),
+            blur: Vec::new(),
+            blade: None,
+            drawn: 0,
+        };
+        let mut rng = super::Rng(0x1234_5679);
+        let mut rt = super::NodeRt::new(def, &mut rng, bevy::prelude::Quat::IDENTITY, f32::INFINITY);
+        // f0000009 2024 emits immediately (delay 0); one tick spawns slot [3] copies.
+        for _ in 0..1 {
+            assert!(rt.step(
+                bevy::math::Affine3A::IDENTITY,
+                1.0 / 60.0,
+                false,
+                &mut rng,
+                &mut cx
+            ));
+        }
+        assert_eq!(
+            rt.children.len(),
+            10,
+            "0x83123844 loop spawns action-4 slot-3 copies of the surviving 2020 child"
+        );
+
+        // 0x83123988..0x831239ac: yaw 0 -> tilt in [-pi/4, 0] * angle degrees; mode 1/2
+        // compose the fixed +-pi/4 X rotations built at 0x83123b84/0x83123cf4.
+        let s = super::SpawnScatter {
+            spawner: (5, 0),
+            yaw: 0.0,
+            count: 1,
+            mode: 0,
+            tail: (0, 0),
+        };
+        let mut a = super::Rng(0x51ed);
+        let mut b = super::Rng(0x51ed);
+        let base = a.spawn_turn(80.0, s);
+        let m1 = b.spawn_turn(
+            80.0,
+            super::SpawnScatter {
+                mode: 1,
+                ..s
+            },
+        );
+        assert!(
+            m1.dot(base * bevy::prelude::Quat::from_rotation_x(PI / 4.0)).abs() > 1.0 - 1e-5,
+            "mode 1 composes the +45 degree X matrix"
+        );
+        let mut b = super::Rng(0x51ed);
+        let m2 = b.spawn_turn(
+            80.0,
+            super::SpawnScatter {
+                mode: 2,
+                ..s
+            },
+        );
+        assert!(
+            m2.dot(base * bevy::prelude::Quat::from_rotation_x(-PI / 4.0)).abs() > 1.0 - 1e-5,
+            "mode 2 composes the -45 degree X matrix"
+        );
+        let mut rng = super::Rng(7);
+        let mut max = 0.0f32;
+        for _ in 0..64 {
+            let dir = rng.spawn_turn(80.0, s) * bevy::prelude::Vec3::Z;
+            max = max.max(dir.angle_between(bevy::prelude::Vec3::Z));
+        }
+        assert!(
+            max <= 80.0 * (PI / 180.0) * (PI / 4.0) + 1e-4 && max > 1e-3,
+            "slot-1 degrees scale the atan2 tilt, got {max}"
+        );
+        let ident = rng.spawn_turn(
+            80.0,
+            super::SpawnScatter {
+                mode: 3,
+                ..s
+            },
+        );
+        assert!(ident.angle_between(bevy::prelude::Quat::IDENTITY) < 1e-6);
     }
 
     #[test]

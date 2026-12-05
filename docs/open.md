@@ -793,7 +793,9 @@ in order:
   (`AppFxParticleAppearance_Model`, reader `0x8311a928`, draw `0x82c707d8`) is fully wired with
   all 55 slots: 0/1-3/7-9/15-18/21 drive the draw, 4/5/6 clamp the scale curves through
   `0x83104390`, and 10-14/19-20/22-34 plus the 35-54 shared tail are parsed and documented;
-  the next `--next ac_boost` ticket is action 4. The eight emitter action ids `28..33,45,117` are mapped
+  the next `--next ac_boost` ticket was action 4; it is now wired (`0x83123748`: slot 1 degrees,
+  slot 2 atan2 yaw bias, slot 3 copy count, slot 4 orientation mode 0/1/2/3; slots 0/5/6 are
+  never indexed) on 2020/2024/2031/2035, and the next ticket is action 43. The eight emitter action ids `28..33,45,117` are mapped
   in `sheets/symbols.csv`; the rest of the action-id to class map is still missing.
   Class names (`FXClusterEmitter_Cone`, `FXClusterAppearance_Model`,
   `Sfx_PointSprite` ...) are in the executable, each source-path string followed by its
