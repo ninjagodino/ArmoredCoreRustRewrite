@@ -795,7 +795,15 @@ in order:
   `0x83104390`, and 10-14/19-20/22-34 plus the 35-54 shared tail are parsed and documented;
   the next `--next ac_boost` ticket was action 4; it is now wired (`0x83123748`: slot 1 degrees,
   slot 2 atan2 yaw bias, slot 3 copy count, slot 4 orientation mode 0/1/2/3; slots 0/5/6 are
-  never indexed) on 2020/2024/2031/2035, and the next ticket is action 43. The eight emitter action ids `28..33,45,117` are mapped
+  never indexed) on 2020/2024/2031/2035. Action 43 (`FXParticleAppearance_Distortion`,
+  parser `0x831992d0`, builder `0x835b7330`, draw `0x83198900`) is fully wired with all 24
+  slots: 0/18 select the six `Sfx_DistortionType0..5` techniques (`haze_technique`; shipped
+  effects author only type 0/1), slot 1 the parser's source-track group, slot 2 the billboard
+  orientation, slots 3/4/5 pair with tracks 6/7/8, slots 8/11/12/13/20 are the variant/track
+  slots and slot 22 has no action-43 accessor (1/0 authored). Slot 15 feeds the material value
+  (`def+0xa4`) through `0x82c6b0a8`. The screen-space pass renders the
+  Type1 normal-map refraction used by every ac_boost effect. The next `--next ac_boost` ticket
+  is action 113 (axial spin, 7 effects). The eight emitter action ids `28..33,45,117` are mapped
   in `sheets/symbols.csv`; the rest of the action-id to class map is still missing.
   Class names (`FXClusterEmitter_Cone`, `FXClusterAppearance_Model`,
   `Sfx_PointSprite` ...) are in the executable, each source-path string followed by its

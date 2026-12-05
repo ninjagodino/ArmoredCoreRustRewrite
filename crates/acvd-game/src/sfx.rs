@@ -1053,16 +1053,77 @@ enum Look {
     /// (the normal map). Width and height are metres. Slots 6..13 are the shader's
     /// `DL_FREG_006..013` constants (`sheets/ffx_actions.csv` row 43); slot 16 is `c20`.
     Haze {
+        /// Slot 0 `def+0x2c`: technique family. The parser `0x831992d0` compares it to 1/2/3
+        /// at `0x831994c4`; 1 selects `Sfx_DistortionType1` (technique 0xd) and 0 selects
+        /// `Sfx_DistortionType0` (0xc) when slot 18 is zero.
         #[allow(dead_code)]
-        texture: i32,
+        variant: i32,
+        /// Slot 1 `def+0x30`: source track group for the parser's `+0x14/+0x18/+0x1c`
+        /// appearance tracks at `0x8319960c`: 1 -> slots 10/11/12, 2 -> slots 18/19/20,
+        /// otherwise 10/11/13.
+        #[allow(dead_code)]
+        track_mode: i32,
+        /// Slot 2 `def+0x34`: billboard orientation selector switched by the draw
+        /// `0x83198900` at `0x83198cb0` (0 -> `0x83198e04`, 1 -> `0x83198d5c`,
+        /// 2 -> `0x83198cc8`; values >= 3 assert). Every ac_boost use is 1.
+        #[allow(dead_code)]
+        orientation: i32,
         width: Curve,
         height: Curve,
-        spin: Curve,
+        /// Slot 5 `def+0x18`: static fallback paired with the slot-8 track. The builder
+        /// `0x835b7860` passes the slot-5 min/max range and the slot-8 track to
+        /// `0x83103108`/`0x83104390` (slots 3/4 pair with tracks 6/7 the same way).
+        #[allow(dead_code)]
+        falloff: Curve,
         curve6: Curve,
         curve7: Curve,
+        /// Slot 8 `def+0x4c`: animated track evaluated by the draw and `c8.x` for the
+        /// no-normal `Sfx_DistortionType0/3/4` techniques.
+        #[allow(dead_code)]
+        curve8: Curve,
         curve9: Curve,
         curve10: Curve,
+        /// Slot 11 `def+0x64`: track used only by the slot-0==0 (Type0) variant; the builder
+        /// at `0x835b7c84` swaps it for the slot-12/13 pair when slot 0 != 0.
+        #[allow(dead_code)]
+        curve11: Curve,
+        /// Slot 12 `def+0x74`: track used by the slot-0!=0 (Type1) variant (`0x835b7d10`).
+        #[allow(dead_code)]
+        curve12: Curve,
+        spin: Curve,
+        #[allow(dead_code)]
+        texture: i32,
+        /// Slot 15 `def+0xa4`: packed material value handed to `0x82c6b0a8` (register 0x14)
+        /// by the draw.
+        #[allow(dead_code)]
+        slot15: i32,
         color: ColorCurve,
+        /// Slot 17 (int curve): parser index for the extra track methods at `0x8319999x`;
+        /// 0 on every shipped action-43 use.
+        #[allow(dead_code)]
+        slot17: i32,
+        /// Slot 18 `def+0x24`: the parser's `target+4`; non-zero switches the technique to the
+        /// distortion-colour-sampler variants 0x10/0x11 (Type4/5). 249 of 250 uses are 0.
+        #[allow(dead_code)]
+        color_sampler: Curve,
+        /// Slot 19 (int curve): the parser's second branch selector at `0x83199990`;
+        /// 0 on every shipped use.
+        #[allow(dead_code)]
+        slot19: Curve,
+        /// Slot 20 `def+0x6c`: track evaluated by the draw (`0x83198f2c`..`0x83198f68`) and
+        /// the parser's mode-2 source track (`0x831997e4`).
+        #[allow(dead_code)]
+        curve20: Curve,
+        /// Slot 21 `def+0x18`: float stored by the builder; the draw never reads it.
+        #[allow(dead_code)]
+        slot21: f32,
+        /// Slot 22: no accessor in the action-43 class (the builder stops at the slot-21
+        /// accessor `0x835b760c`), but authored 1/0 on the boosted effects.
+        #[allow(dead_code)]
+        flag22: i32,
+        /// Slot 23 (int curve): no accessor in the action-43 class; always 0 on the disc.
+        #[allow(dead_code)]
+        slot23: Curve,
     },
     /// Action 107 (`0x6b`): `FXParticleAppearance_RadialBlur` (360 `0x83197ba0` -> `0x831971b0`
     /// -> `0x835b3658`, `FXParticleAppearance_RadialBlur.cpp`). Post-process radial blur ring,
@@ -1224,20 +1285,38 @@ fn look(id: i32, l: &ParamList) -> Option<Look> {
             color: color_curve(p(0)),
             radius: float_curve(p(2)),
         },
-        // f0000300 node 1: 1.2 m, normal map 1206, 1.35 m out the nozzle. The 360
-        // `Sfx_DistortionType1.fpo` constant table maps slots 6/7/9/10/20 straight to
-        // `DL_FREG_006/007/009/010/020`; `0x835b7330` reads slots 0..21 in order and
-        // `0x835b9580` builds the billboard from slots 3/4/13.
+        // f0000300 node 1: 1.5 m, normal map 1206, 1.35 m out the nozzle. The 360
+        // `Sfx_DistortionType1.fpo` constant table maps slots 6/7/9/10 straight to
+        // `DL_FREG_006/007/009/010` and slot 16 to `DL_FREG_020`; `0x835b7330` reads
+        // slots 0..21 in order and `0x835b9580` builds the billboard from slots 3/4/13.
+        // Slot 0 picks the technique family (1 = Type1), slot 18 the colour-sampler
+        // variants, slot 1 the parser's source-track group, and slot 2 the draw's
+        // orientationType (`0x83198cb0`).
         43 => Look::Haze {
-            texture: int(l, 14),
+            variant: int(l, 0),
+            track_mode: int(l, 1),
+            orientation: int(l, 2),
             width: float_curve(p(3)),
             height: float_curve(p(4)),
-            spin: float_curve(p(13)),
+            falloff: float_curve(p(5)),
             curve6: float_curve(p(6)),
             curve7: float_curve(p(7)),
+            curve8: float_curve(p(8)),
             curve9: float_curve(p(9)),
             curve10: float_curve(p(10)),
+            curve11: float_curve(p(11)),
+            curve12: float_curve(p(12)),
+            spin: float_curve(p(13)),
+            texture: int(l, 14),
+            slot15: int(l, 15),
             color: color_curve(p(16)),
+            slot17: int(l, 17),
+            color_sampler: float_curve(p(18)),
+            slot19: float_curve(p(19)),
+            curve20: float_curve(p(20)),
+            slot21: tick(l, 21),
+            flag22: int(l, 22),
+            slot23: float_curve(p(23)),
         },
         // f0000134 child node: s1847 cloud texture, 0.06 m wide, sample every tick, 1 s trail
         // life, 16 segments, white alpha 0.235. The camera-facing strip trails the parent
@@ -1256,6 +1335,35 @@ fn look(id: i32, l: &ParamList) -> Option<Look> {
         },
         _ => return None,
     })
+}
+
+/// The technique index the 360 action-43 parser selects (`0x831992d0`).
+///
+/// Slot 0 (`def+0x2c`) is compared to 1/2/3 at `0x831994c4`: 1 -> 0xd/0x11, 2 -> 0xf,
+/// 3 -> 0xe, otherwise 0xc/0x10. Slot 18 (`def+0x24`, evaluated as `target+4`) picks the
+/// distortion-colour-sampler variant: 0 -> Type1/Type3/Type0, non-zero -> Type5/Type4.
+/// The technique maps 1:1 to the `shader/ffx_shader.bnd` entries `Sfx_DistortionType0..5`
+/// (0xc..0x11), whose constants are `c6/c7/c8` (Type0/3/4), `c6/c7/c9/c10` (Type1/5) and
+/// `c6/c7/c9..c13` (Type2).
+fn haze_technique(variant: i32, color_sampler: bool) -> i32 {
+    match variant {
+        1 => {
+            if color_sampler {
+                0x11
+            } else {
+                0xd
+            }
+        }
+        2 => 0xf,
+        3 => 0xe,
+        _ => {
+            if color_sampler {
+                0x10
+            } else {
+                0xc
+            }
+        }
+    }
 }
 
 /// Build the action-40 Tracer strip from time-stamped history samples.
@@ -3018,6 +3126,8 @@ impl NodeRt {
                 }
             }
             Look::Haze {
+                variant,
+                color_sampler,
                 width,
                 height,
                 curve6,
@@ -3028,7 +3138,13 @@ impl NodeRt {
                 ..
             } => {
                 // Action 43 is a screen-space refraction drawn by `crate::haze`: the marker
-                // entity only carries the world position and the shader constants.
+                // entity only carries the world position and the shader constants. Slot 0/18
+                // pick the 360 technique (`0x831992d0`); the pass implements the Type1
+                // normal-map path used by every ac_boost effect.
+                let technique = haze_technique(*variant, color_sampler.at(t) != 0.0);
+                if !(0xc..=0x11).contains(&technique) {
+                    warn!("action 43: unexpected distortion technique {technique:#x}");
+                }
                 let h = HazeFx {
                     width: width.at(t) * k,
                     height: height.at(t) * k,
@@ -6554,6 +6670,216 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn action_43_distortion_reads_every_authored_slot() {
+        // Registration `0x83199ab8` -> parser `0x831992d0` (slot 0 technique family at
+        // `0x831994c4`, slot 1 source-track group at `0x8319960c`, slot 18 colour sampler at
+        // `0x831995e0`) and builder `0x835b7330` (slots 0..21 at 4*slot). The draw
+        // `0x83198900` switches the billboard orientation on slot 2 at `0x83198cb0` and
+        // evaluates the slot-8/20 tracks at `0x83198b0c`/`0x83198f2c`.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        fn roots(eff: &acvd_formats::ffx::Effect) -> Vec<std::sync::Arc<super::NodeDef>> {
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect()
+        }
+        fn find_haze<'a>(ns: &'a [std::sync::Arc<super::NodeDef>]) -> Option<&'a super::Look> {
+            for n in ns {
+                if let Some(l @ super::Look::Haze { .. }) = &n.look {
+                    return Some(l);
+                }
+                if let Some(l) = find_haze(&n.children) {
+                    return Some(l);
+                }
+                if let super::Kind::Spawner { child, .. } = &n.kind {
+                    if let Some(l) = find_haze(child) {
+                        return Some(l);
+                    }
+                }
+            }
+            None
+        }
+        let haze = |id: i32| {
+            let eff = load(id);
+            let ns = roots(&eff);
+            find_haze(&ns)
+                .cloned()
+                .unwrap_or_else(|| panic!("f{id:07} must parse an action-43 haze"))
+        };
+
+        // f0000300 (ac_boost 300/301 family): Type1, 1.2 m, 1/1/1.6/0.5 shader constants.
+        let f300 = haze(300);
+        let super::Look::Haze {
+            variant,
+            track_mode,
+            orientation,
+            width,
+            height,
+            falloff,
+            curve6,
+            curve7,
+            curve8,
+            curve9,
+            curve10,
+            curve11,
+            curve12,
+            spin,
+            texture,
+            slot15,
+            color,
+            slot17,
+            color_sampler,
+            slot19,
+            curve20,
+            slot21,
+            flag22,
+            slot23,
+        } = &f300
+        else {
+            unreachable!()
+        };
+        assert_eq!(*variant, 1, "slot 0 -> technique 0xd (Type1)");
+        assert_eq!(*track_mode, 1, "slot 1 -> parser group 10/11/12");
+        assert_eq!(*orientation, 1, "slot 2 -> camera-facing draw branch");
+        assert!((width.at(0.0) - 1.2).abs() < 1e-3);
+        assert!((height.at(0.0) - 1.2).abs() < 1e-3);
+        assert!((falloff.at(0.0) - 1.2).abs() < 1e-3, "slot 5 pairs with slot 8");
+        assert!((curve6.at(0.0) - 1.0).abs() < 1e-4);
+        assert!((curve7.at(0.0) - 1.0).abs() < 1e-4);
+        assert!(curve8.at(0.0).abs() < 1e-4, "slot 8 is authored zero here");
+        assert!((curve9.at(0.0) - 1.6).abs() < 1e-4);
+        assert!((curve10.at(0.0) - 0.5).abs() < 1e-4);
+        assert!((curve11.at(0.0) - 1.0).abs() < 1e-4);
+        assert!((curve12.at(0.0) - 0.5).abs() < 1e-4);
+        assert!((spin.at(0.0) + 5.0).abs() < 1e-4);
+        assert_eq!(*texture, 1206);
+        assert_eq!(*slot15, 0, "slot 15");
+        assert!((color.at(0.0) - Vec4::ONE).length() < 1e-6);
+        assert_eq!(*slot17, 0);
+        assert_eq!(color_sampler.at(0.0), 0.0, "slot 18 = 0 keeps Type1");
+        assert_eq!(slot19.at(0.0), 0.0);
+        assert!((curve20.at(0.0) - 1.0).abs() < 1e-6);
+        assert_eq!(*slot21, 0.0);
+        assert_eq!(*flag22, 1, "slot 22 is authored but has no class accessor");
+        assert_eq!(slot23.at(0.0), 0.0);
+        assert_eq!(
+            super::haze_technique(*variant, color_sampler.at(0.0) != 0.0),
+            0xd
+        );
+
+        // f0000121: slot 1 = 2 selects the parser's 18/19/20 source group; the slot-12
+        // track decays 5 -> 0.5 -> 0.2 while slot 13 spins -3 -> -1.5 -> -0.5.
+        let f121 = haze(121);
+        let super::Look::Haze {
+            variant,
+            track_mode,
+            width,
+            falloff,
+            curve6,
+            curve7,
+            curve9,
+            curve12,
+            spin,
+            color_sampler,
+            flag22,
+            ..
+        } = &f121
+        else {
+            unreachable!()
+        };
+        assert_eq!(*variant, 1);
+        assert_eq!(*track_mode, 2, "slot 1 = 2 -> frame/UV group 18/19/20");
+        assert!((width.at(0.0) - 1.0).abs() < 1e-3);
+        assert!((falloff.at(0.0) - 1.0).abs() < 1e-3);
+        assert!((curve6.at(0.167) - 25.0).abs() < 1e-3);
+        assert!((curve7.at(0.167) - 15.0).abs() < 1e-3);
+        assert!((curve9.at(0.0) - 50.0).abs() < 1e-3);
+        assert!(curve9.at(0.25).abs() < 1e-3);
+        assert!((curve12.at(0.167) - 0.5).abs() < 1e-3);
+        assert!((curve12.at(0.333) - 0.2).abs() < 1e-3);
+        assert!((spin.at(0.167) + 1.5).abs() < 1e-3);
+        assert!((spin.at(0.333) + 0.5).abs() < 1e-3);
+        assert_eq!(color_sampler.at(0.0), 0.0);
+        assert_eq!(*flag22, 1);
+
+        // f0000303/304/305: the same mode-2 group with the 1.0/1.0/1.0 width.
+        let f303 = haze(303);
+        let super::Look::Haze {
+            track_mode,
+            width,
+            height,
+            curve6,
+            curve7,
+            curve9,
+            curve12,
+            spin,
+            ..
+        } = &f303
+        else {
+            unreachable!()
+        };
+        assert_eq!(*track_mode, 2);
+        assert!((width.at(0.0) - 1.0).abs() < 1e-3);
+        assert!((height.at(0.0) - 1.0).abs() < 1e-3);
+        assert!((curve6.at(0.333) - 25.0).abs() < 1e-3);
+        assert!((curve7.at(0.333) - 15.0).abs() < 1e-3);
+        assert!((curve9.at(0.167) - 2.0).abs() < 1e-3);
+        assert!((curve12.at(0.333) - 0.5).abs() < 1e-3);
+        assert!((spin.at(0.333) + 1.5).abs() < 1e-3);
+
+        // f0000131: mode 1, 1.5 m, 7/5 shader constants (glide).
+        let f131 = haze(131);
+        let super::Look::Haze {
+            track_mode,
+            width,
+            falloff,
+            curve6,
+            curve7,
+            ..
+        } = &f131
+        else {
+            unreachable!()
+        };
+        assert_eq!(*track_mode, 1);
+        assert!((width.at(0.0) - 1.5).abs() < 1e-3);
+        assert!((falloff.at(0.0) - 1.5).abs() < 1e-3);
+        assert!((curve6.at(0.0) - 7.0).abs() < 1e-4);
+        assert!((curve7.at(0.0) - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn action_43_technique_selector_matches_the_360_parser() {
+        // `0x831992d0`: slot 0 compared to 1/2/3 at `0x831994c4` and the slot-18 flag
+        // (`target+4`) at `0x831995e0` select `shader/ffx_shader.bnd` entries
+        // Sfx_DistortionType0..5 (techniques 0xc..0x11). Shipped effects author only
+        // slot 0 = 0/1 with slot 18 = 0, i.e. Type0/Type1.
+        assert_eq!(super::haze_technique(1, false), 0xd); // Sfx_DistortionType1
+        assert_eq!(super::haze_technique(1, true), 0x11); // Sfx_DistortionType5
+        assert_eq!(super::haze_technique(2, false), 0xf); // Sfx_DistortionType3
+        assert_eq!(super::haze_technique(3, false), 0xe); // Sfx_DistortionType2
+        assert_eq!(super::haze_technique(0, false), 0xc); // Sfx_DistortionType0
+        assert_eq!(super::haze_technique(0, true), 0x10); // Sfx_DistortionType4
     }
 
     #[test]
