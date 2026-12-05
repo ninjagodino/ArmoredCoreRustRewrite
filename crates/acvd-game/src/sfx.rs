@@ -1918,6 +1918,15 @@ enum MotionClass {
 /// never read by the handler. `0x83122c70` then picks one of three movement classes:
 /// `0x8316ad00` (normal), `0x8316ac38` (`[3]` evaluates non-zero at t=0) or `0x8316c180`
 /// (path/`[6]`); all three ticks integrate `[1]` at their `+8` member.
+///
+/// Action 113 (`0x8312c1e8`, node 2101/2102 slot `[6]`) reuses the same base mover with slots
+/// `[0]` speed, `[1]` acceleration curve, `[2]` acceleration scale, `[3]` type-A curve, `[4]`
+/// path int and `[5]` class float, then adds a spin state built by `0x83169fa0` from
+/// `[6]/[7]`, `[8]/[9]`, `[10]/[11]` (xyz rate curve x range) and `[13]`. `0x8316a128` ticks
+/// that state: it builds the delta rotation from the three rate pairs and composes it with the
+/// node's orientation quaternion at node+0x10; `[13]` bit 0 selects the `0x8316a418` vs
+/// `0x8316a44c` composition branch. `[12]` (0x30 in the action) has no accessor in
+/// `0x8312c1e8` and is authored 0/2 only, so it carries no runtime state.
 #[derive(Clone, Debug)]
 struct Motion {
     speed: (f32, f32),
@@ -1931,11 +1940,15 @@ struct Motion {
     /// Action 1 `[5]`: `== 1` routes the final position through the particle matrix
     /// (`0x8316bfcc`/`0x8316b390`); the flat node model's translation is already composed.
     local_space: bool,
-    /// Action 1 `[6]`: non-zero selects the path/acceleration class (`0x8316c180`).
+    /// Action 1 `[6]`: non-zero selects the path/acceleration class (`0x8316c180`). Action 113
+    /// `[5]` feeds the same source field (it has no local-space flag).
     accel_class: f32,
     spin: [(Curve, (f32, f32)); 3],
     /// Action 113 spin rate keys and random ranges; `[6]`/`[8]`/`[10]` in the action list.
     spin_keys: [(Curve, (f32, f32)); 3],
+    /// Action 113 `[13]` bit 0: compose the spin delta on the parent side (`0x8316a418`)
+    /// instead of the node side (`0x8316a44c`).
+    spin_parent: bool,
 }
 
 impl Default for Motion {
@@ -1950,6 +1963,7 @@ impl Default for Motion {
             accel_class: 0.0,
             spin: std::array::from_fn(|_| (Curve::constant(0.0), (0.0, 0.0))),
             spin_keys: std::array::from_fn(|_| (Curve::constant(0.0), (0.0, 0.0))),
+            spin_parent: false,
         }
     }
 }
@@ -1986,15 +2000,27 @@ impl Motion {
                 spin: [0, 2, 4].map(|i| (float_curve(param(l, i)), pair(l, i + 1))),
                 ..default()
             },
-            Some((113, l)) => Self {
-                speed: pair(l, 0),
-                spin_keys: [
-                    (float_curve(param(l, 6)), pair(l, 7)),
-                    (float_curve(param(l, 8)), pair(l, 9)),
-                    (float_curve(param(l, 10)), pair(l, 11)),
-                ],
-                ..default()
-            },
+            Some((113, l)) => {
+                // `0x8312c1e8` feeds 0x83122c70 the base mover (slots 0..5) and 0x83169fa0 the
+                // spin state (slots 6..11/13). Slot 12 (+0x30) is never loaded; disc authors
+                // only 0 or 2 there.
+                let _slot12 = int(l, 12);
+                Self {
+                    speed: pair(l, 0),
+                    accel: float_curve(param(l, 1)),
+                    accel_scale: pair(l, 2),
+                    accel_alt: float_curve(param(l, 3)),
+                    path: int(l, 4).max(0) as u32,
+                    accel_class: float_curve(param(l, 5)).at(0.0),
+                    spin_keys: [
+                        (float_curve(param(l, 6)), pair(l, 7)),
+                        (float_curve(param(l, 8)), pair(l, 9)),
+                        (float_curve(param(l, 10)), pair(l, 11)),
+                    ],
+                    spin_parent: int(l, 13) & 1 != 0,
+                    ..default()
+                }
+            }
             _ => Self::default(),
         }
     }
@@ -2707,6 +2733,20 @@ fn advance_motion(
     *travel += *speed * dt;
 }
 
+/// Action-113 spin composition. `0x8316a128` rewrites only the node orientation at +0x10;
+/// the translation at +0 is left alone. `[13]` bit 0 switches between the two quaternion
+/// composition branches: `0x8316a418` (set) multiplies the delta on the parent side,
+/// `0x8316a44c` (clear) on the node side.
+fn spin_pose(base: Affine3A, spin: Quat, travel: f32, parent_side: bool) -> Affine3A {
+    let (_, base_rot, base_pos) = base.to_scale_rotation_translation();
+    let rot = if parent_side {
+        spin * base_rot
+    } else {
+        base_rot * spin
+    };
+    Affine3A::from_rotation_translation(rot, base_pos + base_rot * (Vec3::Z * travel))
+}
+
 /// One cluster kernel step, matching `0x8316cd20`: gravity `[0]` is integrated over the
 /// frame, then speed change `[1]` scales the velocity along its own direction, and the
 /// scene vector is scaled by `[4]` and added. `down`/`wind` are already in the particle's
@@ -2822,11 +2862,8 @@ impl NodeRt {
         let spin_keys = Vec3::from_array([0, 1, 2].map(|i| def.motion.spin_keys[i].0.at(t)));
         self.spin_angle += spin_keys * self.spin_key_scale * dt;
         let s = self.spin * t + self.spin_angle;
-        let local = self.base
-            * Affine3A::from_rotation_translation(
-                Quat::from_euler(EulerRot::YXZ, -s.y, s.x, -s.z),
-                Vec3::Z * self.travel,
-            );
+        let spin_rot = Quat::from_euler(EulerRot::YXZ, -s.y, s.x, -s.z);
+        let local = spin_pose(self.base, spin_rot, self.travel, def.motion.spin_parent);
         let world = parent * local;
         // A stopped action-40 ribbon keeps drawing its remaining history until the samples age
         // past the trail life.
@@ -5511,6 +5548,124 @@ mod tests {
         let kick = load(119);
         let m = find_spin(&kick).expect("f0000119 action-113 spin motion");
         assert!((m.spin_keys[2].0.at(0.0) - 104.72).abs() < 1e-3);
+    }
+
+    /// Every action-113 param slot consumed by the 360 handler, checked against the real boost
+    /// effects. `0x8312c1e8` reads slots 0..11 and 13; slot 12 (+0x30) has no accessor.
+    /// `0x83122c70` builds the base mover from slots 0..5 and `0x83169fa0` the spin state from
+    /// slots 6..11/13; `0x8316a128` ticks it.
+    #[test]
+    fn action_113_movement_reads_every_authored_slot() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        let read = |id: i32| {
+            let eff = load(id);
+            let mut out = Vec::new();
+            fn walk<'a>(pl: &'a super::ParamList, out: &mut Vec<&'a super::ParamList>) {
+                for p in &pl.params {
+                    if let super::Value::Node(aid, sub) = &p.value {
+                        if p.kind == 38 && *aid == 113 {
+                            out.push(sub);
+                        }
+                        walk(sub, out);
+                    }
+                }
+            }
+            walk(&eff.params1, &mut out);
+            for a in eff.states.first().into_iter().flat_map(|s| &s.actions) {
+                walk(&a.params, &mut out);
+            }
+            let l = *out.first().unwrap_or_else(|| panic!("f{id:07} action 113"));
+            (super::Motion::read(Some((113, l))), super::int(l, 12))
+        };
+
+        // f0000119 kick: slots 0/2/10/13 authored, 1/3/4/5 zero.
+        let (m, slot12) = read(119);
+        assert_eq!(m.speed, (1.0, 3.0), "f0000119 [0] speed range");
+        assert_eq!(m.accel.at(0.2), 0.0, "f0000119 [1] acceleration");
+        assert_eq!(m.accel_scale, (1.0, 1.0), "f0000119 [2] scale");
+        assert_eq!(m.accel_alt.at(0.0), 0.0, "f0000119 [3] type-A curve");
+        assert_eq!(m.path, 0, "f0000119 [4] path");
+        assert_eq!(m.accel_class, 0.0, "f0000119 [5] class");
+        assert_eq!(m.spin_keys[0].0.at(0.2), 0.0, "f0000119 [6]");
+        assert_eq!(m.spin_keys[1].0.at(0.2), 0.0, "f0000119 [8]");
+        assert_eq!(m.spin_keys[2].1, (1.0, 1.0), "f0000119 [11] range");
+        assert_eq!(slot12, 0, "f0000119 [12]");
+        assert!(m.spin_parent, "f0000119 [13] = 1");
+        assert!((m.spin_keys[2].0.at(0.0) - 104.72).abs() < 1e-3);
+
+        // f0000137 (wall jump) keeps slot0=1..3 and slot2=1 and spins at 104.72.
+        let (m, slot12) = read(137);
+        assert_eq!(m.speed, (1.0, 3.0));
+        assert_eq!(m.accel_scale, (1.0, 1.0));
+        assert!(m.spin_parent);
+        assert_eq!(slot12, 0);
+        assert!((m.spin_keys[2].0.at(0.0) - 104.72).abs() < 1e-3);
+
+        // f0000303 ramps the Z rate 0 -> 104.72 over 0.133 s; 304/305 use 94.25.
+        let (m, _) = read(303);
+        assert_eq!(m.spin_keys[2].0.at(0.0), 0.0);
+        assert!((m.spin_keys[2].0.at(0.2) - 104.72).abs() < 1e-3);
+        assert!(m.spin_parent);
+        let (m, _) = read(304);
+        assert!((m.spin_keys[2].0.at(0.2) - 94.25).abs() < 1e-3);
+        let (m, _) = read(305);
+        assert!((m.spin_keys[2].0.at(0.2) - 94.25).abs() < 1e-3);
+
+        // f0001406 authors only slot12 = 2 / slot13 = 0: no motion, no spin.
+        let (m, slot12) = read(1406);
+        assert_eq!(m.speed, (0.0, 0.0));
+        assert_eq!(m.spin_keys[2].0.at(0.2), 0.0);
+        assert_eq!(slot12, 2);
+        assert!(!m.spin_parent);
+
+        // f0004108 authors a non-zero [3] type-A curve and X/Z spin pairs, slot12 = 2.
+        let (m, slot12) = read(4108);
+        assert_eq!(m.speed, (7.6, 8.4));
+        assert_eq!(m.accel_alt.at(0.0), -5.0);
+        assert_eq!(m.accel_alt.at(0.25), 15.0);
+        assert_eq!(m.class(), super::MotionClass::Alt);
+        assert!((m.spin_keys[0].0.at(0.0) + 0.21).abs() < 1e-3);
+        assert!((m.spin_keys[2].0.at(0.0) - 0.21).abs() < 1e-3);
+        assert_eq!(slot12, 2);
+        assert!(m.spin_parent);
+    }
+
+    /// `0x8316a128` rewrites the node orientation at +0x10 only; `[13]` bit 0 chooses the
+    /// `0x8316a418` (parent-side) vs `0x8316a44c` (node-side) quaternion product.
+    #[test]
+    fn action_113_spin_parent_flag_switches_composition_order() {
+        use bevy::math::Affine3A;
+        use bevy::prelude::Quat;
+        let base = Affine3A::from_rotation_translation(
+            Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+            Vec3::new(1.0, 2.0, 3.0),
+        );
+        let spin = Quat::from_rotation_z(0.5);
+        let node = super::spin_pose(base, spin, 2.0, false);
+        let parent = super::spin_pose(base, spin, 2.0, true);
+        let (_, base_rot, _) = base.to_scale_rotation_translation();
+        let (_, node_rot, node_pos) = node.to_scale_rotation_translation();
+        let (_, parent_rot, parent_pos) = parent.to_scale_rotation_translation();
+        assert!(node_rot.abs_diff_eq(base_rot * spin, 1e-5));
+        assert!(parent_rot.abs_diff_eq(spin * base_rot, 1e-5));
+        assert!(!node_rot.abs_diff_eq(parent_rot, 1e-4));
+        assert!(node_pos.abs_diff_eq(parent_pos, 1e-5));
+        assert!(node_pos.abs_diff_eq(
+            Vec3::new(1.0, 2.0, 3.0) + base_rot * (Vec3::Z * 2.0),
+            1e-5
+        ));
     }
 
     #[test]

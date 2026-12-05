@@ -802,8 +802,11 @@ in order:
   orientation, slots 3/4/5 pair with tracks 6/7/8, slots 8/11/12/13/20 are the variant/track
   slots and slot 22 has no action-43 accessor (1/0 authored). Slot 15 feeds the material value
   (`def+0xa4`) through `0x82c6b0a8`. The screen-space pass renders the
-  Type1 normal-map refraction used by every ac_boost effect. The next `--next ac_boost` ticket
-  is action 113 (axial spin, 7 effects). The eight emitter action ids `28..33,45,117` are mapped
+  Type1 normal-map refraction used by every ac_boost effect. Action 113 (axial spin) is now
+  fully wired: `0x8312c1e8` reads slots 0..11 + 13 (slot 12 has no accessor), slots 0..5 feed
+  the base mover `0x83122c70` and slots 6..11/13 the spin state `0x83169fa0`/`0x8316a128`
+  (slot13 bit0 selects the composition branch). The next `--next ac_boost` ticket is action 24
+  (point light, 5 effects). The eight emitter action ids `28..33,45,117` are mapped
   in `sheets/symbols.csv`; the rest of the action-id to class map is still missing.
   Class names (`FXClusterEmitter_Cone`, `FXClusterAppearance_Model`,
   `Sfx_PointSprite` ...) are in the executable, each source-path string followed by its
