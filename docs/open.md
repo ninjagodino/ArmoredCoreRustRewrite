@@ -787,8 +787,11 @@ in order:
   `sheets/ffx_actions.csv`; the rest are inferred from the effect files. Action 71
   (`FXClusterAppearance_Billboard`, `0x835b1548`/`0x831969e0`/`0x835b2940`) is fully wired
   with all 44 slots, the `[2]/[29]/[30]` technique formula and the `Arg(5,0)` bank rule
-  (`0x8311f258` serves banks 1/2/3 only); its 10 effects still block on action 28, the next
-  `--next ac_boost` ticket. The 360 action-id to class map is still missing.
+  (`0x8311f258` serves banks 1/2/3 only). Action 28 (`FXClusterEmitter_Cone`,
+  `0x8314fdc0`/`0x831501c8`) is fully wired with slots 0/2/6/7 (slot 0 skipped by the def reader
+  `0x8314fdc0`, slot 2 lean, slot 6 emission type `0x83148828`, slot 7 cached int); the next
+  `--next ac_boost` ticket is action 61. The eight emitter action ids `28..33,45,117` are mapped
+  in `sheets/symbols.csv`; the rest of the action-id to class map is still missing.
   Class names (`FXClusterEmitter_Cone`, `FXClusterAppearance_Model`,
   `Sfx_PointSprite` ...) are in the executable, each source-path string followed by its
   vtable (near 0x82172a40 and 0x82230e80); `FXBasicActionHandler` is referenced at 0x83121988

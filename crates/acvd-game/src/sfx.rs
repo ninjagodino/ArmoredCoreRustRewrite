@@ -10,7 +10,7 @@
 //! booster effects on them the way the 360 dispatcher `0x828932a0` does.
 
 use std::collections::HashMap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
 use acvd_data::find;
@@ -1408,13 +1408,67 @@ enum EmitterShape {
     Sphere { radius: Curve },
 }
 
+/// Action-28 slot `[6]` (`FXClusterEmitter_Cone`). The def reader `0x8314fdc0` stores the slot at
+/// def+0x30; the evaluator `0x831501c8` passes it as `r7` to the shared basis builder `0x83148828`,
+/// which asserts `emission type <= 3` (`0x82172834`, "invalid emission type.") and selects the
+/// particle basis: `0` = the combined emitter basis, `1` = the global `0x83b687f0` frame,
+/// `2` = the global `0x83b68830` frame, `3` = the raw node basis. The two global frames are ±90°
+/// X rotations built by `0x836e0ca8` (π/2) and `0x836e0e80` (3π/2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmissionBasis {
+    Emitter,
+    RotateX90,
+    RotateX270,
+    Raw,
+}
+
+impl EmissionBasis {
+    fn from_int(v: i32) -> Self {
+        // The 360 asserts on values above 3; shipped effects only use 0, 1 and 2.
+        match v {
+            1 => Self::RotateX90,
+            2 => Self::RotateX270,
+            3 => Self::Raw,
+            _ => Self::Emitter,
+        }
+    }
+
+    /// The 360 rotates the emitter's basis by the selected global frame. The rewrite samples the
+    /// direction in the node frame, so applying the same rotation to the direction is equivalent.
+    fn apply(self, dir: Vec3) -> Vec3 {
+        match self {
+            Self::Emitter | Self::Raw => dir,
+            Self::RotateX90 => Quat::from_rotation_x(FRAC_PI_2) * dir,
+            Self::RotateX270 => Quat::from_rotation_x(3.0 * FRAC_PI_2) * dir,
+        }
+    }
+}
+
 /// Where particles start: shape, spread angle, speed, size multipliers, and emitter tint curve.
 #[derive(Clone, Debug)]
 struct Emitter {
     shape: EmitterShape,
+    /// Action-28 slot `[0]`: the spawner `Arg(group, index)`. The Cone def reader `0x8314fdc0`
+    /// starts at param index 1 (`lwz r3, 4(r11)`), so slot 0 is never evaluated; every shipped
+    /// `ac_boost` cone authors `Arg(5,0)` and `0x8311f258` returns null for bank 5.
+    #[allow(dead_code)]
+    spawner: (i32, i32),
     angle: f32,
+    /// Action-28 slot `[2]`: signed cone-lean fraction. `0x831501c8` samples the slot-2 curve
+    /// (def+0x20) and turns it into an offset/scale for the direction generator `0x83148368`:
+    /// lean > 0 -> centre = the slot-1 apex angle, spread = 1 - lean; otherwise centre = 0 and
+    /// spread = 1 + lean (`0x831502c8`..`0x83150304`). `0` (all `ac_boost` uses) keeps the
+    /// validated cone sampler unchanged.
+    lean: f32,
     speed: Spread,
     size: [Spread; 3],
+    /// Action-28 slot `[6]`.
+    emission: EmissionBasis,
+    /// Action-28 slot `[7]`: an int the 360 def reader caches on the action at +0x10. The Cone
+    /// evaluator (`0x831501c8`) and the wrapper vtable (`0x82172a78` slots +0/+8) read only
+    /// def+0x18..+0x30, so this slot does not alter the emitted particles; it is retained so the
+    /// authored value is not lost.
+    serialized: i32,
     color: ColorCurve,
 }
 
@@ -1424,50 +1478,66 @@ impl Emitter {
         match a {
             Some((28, l)) => Self {
                 shape: EmitterShape::Cone,
+                spawner: arg(l, 0),
                 angle: float_curve(p(l, 1)).at(0.0),
+                lean: float_curve(p(l, 2)).at(0.0),
                 speed: Spread::read(p(l, 3)),
                 size: [
                     Spread::read(p(l, 4)),
                     Spread::read(p(l, 5)),
                     Spread::read(p(l, 8)),
                 ],
+                emission: EmissionBasis::from_int(int(l, 6)),
+                serialized: int(l, 7),
                 color: color_curve(p(l, 9)),
             },
             Some((30, l)) => Self {
                 shape: EmitterShape::Circle {
                     radius: float_curve(p(l, 1)),
                 },
+                spawner: (0, 0),
                 angle: float_curve(p(l, 2)).at(0.0),
+                lean: 0.0,
                 speed: Spread::read(p(l, 4)),
                 size: [
                     Spread::read(p(l, 5)),
                     Spread::read(p(l, 6)),
                     Spread::read(p(l, 10)),
                 ],
+                emission: EmissionBasis::Emitter,
+                serialized: 0,
                 color: color_curve(p(l, 12)),
             },
             Some((31, l)) => Self {
                 shape: EmitterShape::Sphere {
                     radius: float_curve(p(l, 1)),
                 },
+                spawner: (0, 0),
                 angle: float_curve(p(l, 2)).at(0.0),
+                lean: 0.0,
                 speed: Spread::read(p(l, 4)),
                 size: [
                     Spread::read(p(l, 5)),
                     Spread::read(p(l, 6)),
                     Spread::read(p(l, 9)),
                 ],
+                emission: EmissionBasis::Emitter,
+                serialized: 0,
                 color: color_curve(p(l, 11)),
             },
             Some((117, l)) => Self {
                 shape: EmitterShape::Cone,
+                spawner: (0, 0),
                 angle: float_curve(p(l, 4)).at(0.0),
+                lean: 0.0,
                 speed: Spread::read(p(l, 6)),
                 size: [
                     Spread::read(p(l, 7)),
                     Spread::read(p(l, 8)),
                     Spread::read(p(l, 11)),
                 ],
+                emission: EmissionBasis::Emitter,
+                serialized: 0,
                 color: color_curve(p(l, 14)),
             },
             Some((4, l)) => Self {
@@ -1478,9 +1548,13 @@ impl Emitter {
                 let one = || Spread::Curve(Curve::constant(1.0), 0.0);
                 Self {
                     shape: EmitterShape::Cone,
+                    spawner: (0, 0),
                     angle: 0.0,
+                    lean: 0.0,
                     speed: Spread::Curve(Curve::constant(0.0), 0.0),
                     size: [one(), one(), one()],
+                    emission: EmissionBasis::Emitter,
+                    serialized: 0,
                     color: color_curve(None),
                 }
             }
@@ -1893,13 +1967,17 @@ fn sparks(l: &ParamList) -> ClusterDef {
         max: int(l, 5).max(int(l, 9)).max(1) as usize,
         emitter: Emitter {
             shape: EmitterShape::Cone,
+            spawner: (0, 0),
             angle: float_curve(param(l, 12)).at(0.0),
+            lean: 0.0,
             speed: Spread::Range(pair(l, 14).0, pair(l, 14).1),
             size: [
                 Spread::read(param(l, 3)).with_curve(1.0),
                 Spread::Curve(Curve::constant(1.0), 0.0),
                 Spread::Curve(Curve::constant(1.0), 0.0),
             ],
+            emission: EmissionBasis::Emitter,
+            serialized: 0,
             color: color_curve(None),
         },
         look: ParticleLook {
@@ -1970,6 +2048,25 @@ impl Rng {
         let sin = (1.0 - cos * cos).max(0.0).sqrt();
         let phi = self.next() * TAU;
         Vec3::new(sin * phi.cos(), sin * phi.sin(), cos)
+    }
+
+    /// Action-28 slot `[2]` cone lean. The 360 direction generator `0x83148368` combines a
+    /// per-particle random with the slot-1 apex angle through `0x831501c8`'s offset/scale:
+    /// `lean > 0` -> centre = apex, spread = `1 - lean`; otherwise centre = 0, spread =
+    /// `1 + lean`. Sampling the reduced cone and tilting its axis by the centre reproduces
+    /// those two end points (lean ±1 collapses to the axis or the `lean > 0` offset).
+    fn cone_biased(&mut self, angle: f32, lean: f32) -> Vec3 {
+        let lean = lean.clamp(-1.0, 1.0);
+        if lean == 0.0 {
+            return self.cone(angle);
+        }
+        let (centre, spread) = if lean > 0.0 {
+            (angle, angle * (1.0 - lean))
+        } else {
+            (0.0, angle * (1.0 + lean))
+        };
+        let dir = self.cone(spread.max(0.0));
+        Quat::from_rotation_x(centre.to_radians()) * dir
     }
 }
 
@@ -2889,8 +2986,14 @@ impl NodeRt {
         force_world: bool,
         rng: &mut Rng,
     ) -> Particle {
+        // Slot 7 is cached by the 360 def reader at action+0x10 and never read by the emitter
+        // evaluator; keep the authored value checked so the parsed slot is observable.
+        debug_assert!((0..=1).contains(&c.emitter.serialized), "action 28 slot 7");
         let (local_offset, dir) = match &c.emitter.shape {
-            EmitterShape::Cone => (Vec3::ZERO, rng.cone(c.emitter.angle)),
+            EmitterShape::Cone => {
+                let dir = rng.cone_biased(c.emitter.angle, c.emitter.lean);
+                (Vec3::ZERO, c.emitter.emission.apply(dir))
+            }
             EmitterShape::Circle { radius } => {
                 // Action 30 (`FXClusterEmitter_Circle`): uniform around the horizontal XZ ring of
                 // radius `r`, moving radially outward at polar tilt `angle` from +Y (`90°` = XZ).
@@ -5142,6 +5245,139 @@ mod tests {
         let mut s = (roll.speed.0, 0.0);
         super::advance_motion(&roll, 1.0, &mut s.0, &mut s.1, 0.0, 1.0 / 60.0);
         assert!((s.1 - 20.0 / 60.0).abs() < 1e-6, "travel {}", s.1);
+    }
+
+    #[test]
+    fn action_28_cone_reads_every_authored_slot() {
+        // 0x831501b0 registers action id 0x1c (28) -> 0x8314fdc0
+        // (FXClusterEmitter_Cone) and factory 0x83150150; vtable 0x82172a78 +8 is the evaluator
+        // 0x831501c8. The def reader reads params 1/2/3 as tracks (def+0x18/+0x20/+0x28), slot 6
+        // through the +0x28 getter into def+0x30, and caches 4/5/8/9/7 on the action; its first
+        // getter is index 1 (0x8314fde8 `lwz r3, 4(r11)`), so slot 0 is never evaluated.
+        // 0x831501c8 passes slot 6 as r7 to 0x83148828, whose assertion string is
+        // "invalid emission type." (0x82172834).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let Ok(disc) = acvd_formats::vfs::Disc::default_for(root) else {
+            return;
+        };
+        let load = |id: i32| {
+            let bytes = acvd_formats::vfs::open(&disc, &format!("{}|f{id:07}.ffx", super::EFFECTS))
+                .expect("ffx entry");
+            acvd_formats::ffx::read(&bytes).expect("parse ffx")
+        };
+        fn roots(eff: &acvd_formats::ffx::Effect) -> Vec<std::sync::Arc<super::NodeDef>> {
+            super::nodes(&eff.params1)
+                .into_iter()
+                .chain(
+                    eff.states
+                        .first()
+                        .into_iter()
+                        .flat_map(|s| &s.actions)
+                        .flat_map(|a| super::nodes(&a.params)),
+                )
+                .collect()
+        }
+        fn collect<'a>(
+            ns: &'a [std::sync::Arc<super::NodeDef>],
+            out: &mut Vec<&'a super::ClusterDef>,
+        ) {
+            for n in ns {
+                if let super::Kind::Cluster(c) = &n.kind {
+                    out.push(c);
+                }
+                collect(&n.children, out);
+                if let super::Kind::Spawner { child, .. } = &n.kind {
+                    collect(child, out);
+                }
+            }
+        }
+        // Action 28 is the only emitter that carries the bank-5 spawner Arg.
+        let cones = |id: i32| {
+            let eff = load(id);
+            let ns = roots(&eff);
+            let mut out = Vec::new();
+            collect(&ns, &mut out);
+            out.into_iter()
+                .cloned()
+                .filter(|c| c.emitter.spawner == (5, 0))
+                .collect::<Vec<_>>()
+        };
+        let size_x = |c: &super::ClusterDef| match &c.emitter.size[0] {
+            super::Spread::Curve(curve, _) => curve.at(0.0),
+            super::Spread::Range(a, _) => *a,
+        };
+
+        let f119 = cones(119);
+        assert_eq!(f119.len(), 1, "f0000119 action 28");
+        let e = &f119[0].emitter;
+        assert_eq!(e.spawner, (5, 0), "slot 0 Arg(5,0)");
+        assert!((e.angle - 0.5).abs() < 1e-6, "slot 1 apex 0.5°");
+        assert_eq!(e.lean, 0.0, "slot 2");
+        assert_eq!(e.emission, super::EmissionBasis::Emitter, "slot 6 = 0");
+        assert_eq!(e.serialized, 1, "slot 7 = 1");
+        assert!((size_x(&f119[0]) - 1.1).abs() < 1e-5, "slot 4 = 1.1");
+
+        let f131 = cones(131);
+        assert_eq!(f131.len(), 3, "f0000131 action 28 count");
+        let mut angles = f131.iter().map(|c| c.emitter.angle).collect::<Vec<_>>();
+        angles.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(angles, vec![0.5, 80.0, 80.0], "slot 1");
+        assert!(f131.iter().all(|c| c.emitter.serialized == 1), "slot 7");
+
+        let f300 = cones(300);
+        assert_eq!(f300.len(), 2, "f0000300 action 28 count");
+        assert!(f300.iter().all(|c| c.emitter.serialized == 0), "slot 7 = 0");
+        let mut sizes = f300.iter().map(size_x).collect::<Vec<_>>();
+        sizes.sort_by(|a, b| a.total_cmp(b));
+        assert!((sizes[0] - 0.65).abs() < 1e-5, "slot 4 curve start");
+        assert!((sizes[1] - 1.1).abs() < 1e-5, "slot 4");
+
+        let f766 = cones(766);
+        assert_eq!(f766.len(), 4, "f0000766 action 28 count");
+        let mut flags = f766.iter().map(|c| c.emitter.serialized).collect::<Vec<_>>();
+        flags.sort_unstable();
+        assert_eq!(flags, vec![0, 1, 1, 1], "slot 7");
+    }
+
+    #[test]
+    fn action_28_cone_lean_and_emission_basis_follow_360_math() {
+        // 0x831501c8 samples def+0x20 (slot 2) and converts it at 0x831502c8..0x83150304 into
+        // the offset/spread passed to the direction generator 0x83148368. Slot 6 reaches the
+        // basis builder 0x83148828, which rotates by the ±90° global frames 0x83b687f0 /
+        // 0x83b68830 (set up by 0x836e0ca8 / 0x836e0e80) or returns the raw basis.
+        let mut a = super::Rng(0x9abc_def0);
+        let mut b = super::Rng(0x9abc_def0);
+        for _ in 0..32 {
+            assert_eq!(a.cone_biased(80.0, 0.0), b.cone(80.0), "lean 0 keeps the sampler");
+        }
+        let mut rng = super::Rng(9);
+        let axis = bevy::prelude::Quat::from_rotation_x(80f32.to_radians())
+            * bevy::prelude::Vec3::Z;
+        let d = rng.cone_biased(80.0, 1.0);
+        assert!(d.distance(axis) < 1e-5, "lean 1 collapses to the tilted axis");
+        let d = rng.cone_biased(80.0, -1.0);
+        assert!(d.distance(bevy::prelude::Vec3::Z) < 1e-5, "lean -1 collapses to +Z");
+        let d = rng.cone_biased(80.0, 0.5);
+        assert!(
+            d.angle_between(axis) <= 20f32.to_radians() + 1e-4,
+            "lean 0.5 keeps spread within the reduced apex"
+        );
+        assert_eq!(super::EmissionBasis::from_int(0), super::EmissionBasis::Emitter);
+        assert_eq!(super::EmissionBasis::from_int(1), super::EmissionBasis::RotateX90);
+        assert_eq!(super::EmissionBasis::from_int(2), super::EmissionBasis::RotateX270);
+        assert_eq!(super::EmissionBasis::from_int(3), super::EmissionBasis::Raw);
+        assert_eq!(
+            super::EmissionBasis::from_int(4),
+            super::EmissionBasis::Emitter,
+            "the 360 asserts above 3; clamp to the default"
+        );
+        let z = bevy::prelude::Vec3::Z;
+        let r90 = bevy::prelude::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) * z;
+        assert!(super::EmissionBasis::RotateX90.apply(z).distance(r90) < 1e-6);
     }
 
     #[test]
