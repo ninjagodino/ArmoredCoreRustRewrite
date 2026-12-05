@@ -1925,7 +1925,8 @@ enum MotionClass {
 /// `[6]/[7]`, `[8]/[9]`, `[10]/[11]` (xyz rate curve x range) and `[13]`. `0x8316a128` ticks
 /// that state: it builds the delta rotation from the three rate pairs and composes it with the
 /// node's orientation quaternion at node+0x10; `[13]` bit 0 selects the `0x8316a418` vs
-/// `0x8316a44c` composition branch. `[12]` (0x30 in the action) has no accessor in
+/// `0x8316a44c` composition branch (set = node-side product, clear = parent-side product).
+/// `[12]` (0x30 in the action) has no accessor in
 /// `0x8312c1e8` and is authored 0/2 only, so it carries no runtime state.
 #[derive(Clone, Debug)]
 struct Motion {
@@ -1946,8 +1947,8 @@ struct Motion {
     spin: [(Curve, (f32, f32)); 3],
     /// Action 113 spin rate keys and random ranges; `[6]`/`[8]`/`[10]` in the action list.
     spin_keys: [(Curve, (f32, f32)); 3],
-    /// Action 113 `[13]` bit 0: compose the spin delta on the parent side (`0x8316a418`)
-    /// instead of the node side (`0x8316a44c`).
+    /// Action 113 `[13]` bit 0 clear: compose the spin delta on the parent side
+    /// (`0x8316a44c`); set uses the node-side product (`0x8316a418`), the common case.
     spin_parent: bool,
 }
 
@@ -2017,7 +2018,7 @@ impl Motion {
                         (float_curve(param(l, 8)), pair(l, 9)),
                         (float_curve(param(l, 10)), pair(l, 11)),
                     ],
-                    spin_parent: int(l, 13) & 1 != 0,
+                    spin_parent: int(l, 13) & 1 == 0,
                     ..default()
                 }
             }
@@ -2735,8 +2736,8 @@ fn advance_motion(
 
 /// Action-113 spin composition. `0x8316a128` rewrites only the node orientation at +0x10;
 /// the translation at +0 is left alone. `[13]` bit 0 switches between the two quaternion
-/// composition branches: `0x8316a418` (set) multiplies the delta on the parent side,
-/// `0x8316a44c` (clear) on the node side.
+/// composition branches: `0x8316a418` (set) is the node-side product (the common case),
+/// `0x8316a44c` (clear) the parent-side product.
 fn spin_pose(base: Affine3A, spin: Quat, travel: f32, parent_side: bool) -> Affine3A {
     let (_, base_rot, base_pos) = base.to_scale_rotation_translation();
     let rot = if parent_side {
@@ -5602,14 +5603,14 @@ mod tests {
         assert_eq!(m.spin_keys[1].0.at(0.2), 0.0, "f0000119 [8]");
         assert_eq!(m.spin_keys[2].1, (1.0, 1.0), "f0000119 [11] range");
         assert_eq!(slot12, 0, "f0000119 [12]");
-        assert!(m.spin_parent, "f0000119 [13] = 1");
+        assert!(!m.spin_parent, "f0000119 [13] = 1 selects the node-side branch");
         assert!((m.spin_keys[2].0.at(0.0) - 104.72).abs() < 1e-3);
 
         // f0000137 (wall jump) keeps slot0=1..3 and slot2=1 and spins at 104.72.
         let (m, slot12) = read(137);
         assert_eq!(m.speed, (1.0, 3.0));
         assert_eq!(m.accel_scale, (1.0, 1.0));
-        assert!(m.spin_parent);
+        assert!(!m.spin_parent);
         assert_eq!(slot12, 0);
         assert!((m.spin_keys[2].0.at(0.0) - 104.72).abs() < 1e-3);
 
@@ -5617,7 +5618,7 @@ mod tests {
         let (m, _) = read(303);
         assert_eq!(m.spin_keys[2].0.at(0.0), 0.0);
         assert!((m.spin_keys[2].0.at(0.2) - 104.72).abs() < 1e-3);
-        assert!(m.spin_parent);
+        assert!(!m.spin_parent);
         let (m, _) = read(304);
         assert!((m.spin_keys[2].0.at(0.2) - 94.25).abs() < 1e-3);
         let (m, _) = read(305);
@@ -5628,7 +5629,7 @@ mod tests {
         assert_eq!(m.speed, (0.0, 0.0));
         assert_eq!(m.spin_keys[2].0.at(0.2), 0.0);
         assert_eq!(slot12, 2);
-        assert!(!m.spin_parent);
+        assert!(m.spin_parent);
 
         // f0004108 authors a non-zero [3] type-A curve and X/Z spin pairs, slot12 = 2.
         let (m, slot12) = read(4108);
@@ -5639,11 +5640,11 @@ mod tests {
         assert!((m.spin_keys[0].0.at(0.0) + 0.21).abs() < 1e-3);
         assert!((m.spin_keys[2].0.at(0.0) - 0.21).abs() < 1e-3);
         assert_eq!(slot12, 2);
-        assert!(m.spin_parent);
+        assert!(!m.spin_parent);
     }
 
     /// `0x8316a128` rewrites the node orientation at +0x10 only; `[13]` bit 0 chooses the
-    /// `0x8316a418` (parent-side) vs `0x8316a44c` (node-side) quaternion product.
+    /// `0x8316a418` (node-side) vs `0x8316a44c` (parent-side) quaternion product.
     #[test]
     fn action_113_spin_parent_flag_switches_composition_order() {
         use bevy::math::Affine3A;
